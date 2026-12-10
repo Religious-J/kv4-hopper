@@ -78,6 +78,15 @@ build and nvcc 13.2. Head dimension 128,
 1–8 query heads per KV head. Not supported: MLA models, head dimension 64 or 256, sliding-window layers, speculative
 decoding. Tensor parallelism was checked for correctness only, at TP = 2. See Section 10 of the report for the limitations.
 
+### H20 paged MXFP4 decode
+
+This branch selects an H20-specific schedule for paged MXFP4 decode (head dimension 128).
+It expands V scales once per tile in shared memory and uses warp-level FP16 MMA for PV.
+The four-head kernel also interleaves short QK WGMMA groups while preserving each score's
+accumulation order. The schedule uses the existing KV page layout, split boundaries, and
+merge. Select the MXFP4 path in the vLLM plugin with `KV4_VLLM=1 KV4_RECIPE=0 KV4_FORMAT=mxfp4`
+and `--kv-cache-dtype ultraquant_4bit --block-size 64`.
+
 ## Layout
 
 | Path | Contents |

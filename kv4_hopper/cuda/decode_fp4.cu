@@ -21,15 +21,25 @@
 //   C = R2 (dim g; tokens 2t+8, 2t+9), D = R3 (dim g+8; same).
 //   V scales per stage (2 KB): [wg 2][kh 2][mt 2][warp 4][t 4][kk 4][j 2][e 2], token 128wg + 16(4kh+kk) + 2t + 8j + e,
 //   group 4mt + warp.
+#include <string_view>
 #include <type_traits>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include "common.cuh"
 
 namespace {
 using namespace kv4cu;
+
+__device__ __forceinline__ void mma_pv_sync(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
 
 constexpr float P_SHIFT = 10.f;
 
@@ -42,6 +52,7 @@ constexpr int NTHREADS = NCWARPS * 32 + 32;
 constexpr int NPAD = 8;
 constexpr int GQA = 4;  // default group size; G = 8 (11-11) fills the wgmma N = 8 with real query heads
 constexpr int CODE_BYTES = STAGE * ROW_BYTES;  // 16 KB
+
 // scale bytes per stage: NVFP4 8 E4M3 per token row (2 KB); MXFP4 4 E8M0 per token row (1 KB)
 template <bool MX>
 constexpr int sc_bytes() { return STAGE * (MX ? 4 : 8); }
@@ -155,7 +166,8 @@ __device__ __forceinline__ uint32_t mx_hi(uint32_t x, uint32_t negB) { return __
 // G (11-11): query heads per kv head, 4 or 8. The QK and PV wgmmas have N = 8 query rows either way; with G = 4 rows
 // 4..7 are zero padding and lanes t = 2, 3 take row g + 8 of heads 0..3 (shuffle), with G = 8 every lane owns heads
 // 2t, 2t + 1 over both rows g and g + 8, so the softmax work per lane doubles and the tensor-core work is unchanged.
-template <int NST, bool MX, bool ILP, int DIAG = 0, bool PAGED = false, int G = 4, int ABL = 7>
+template <int NST, bool MX, bool ILP, int DIAG = 0, bool PAGED = false, int G = 4, int ABL = 7,
+          bool H20_MX = false>
 __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t* __restrict__ kp,   // (B,HKV,S,64)
                                                                 const uint8_t* __restrict__ ksc,  // (B,HKV,S,8)
                                                                 const uint8_t* __restrict__ vp,
@@ -180,6 +192,8 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
   float* s_lc = s_wmax + 16 * G;
   uint64_t* full = reinterpret_cast<uint64_t*>(s_lc + 16 * G);
   uint64_t* empty = full + NST;
+  static_assert(!H20_MX || (PAGED && MX && DIAG == 0 && ABL == 7 && !ILP));
+  constexpr bool QK_HALF_PIPE = H20_MX && G == 4;
 
   const int split = blockIdx.x, h = blockIdx.y, b = blockIdx.z, splits = gridDim.x;
   const int tok_per = S / splits, tok0 = split * tok_per;
@@ -365,91 +379,137 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
         }
       }
     };
+    if constexpr (QK_HALF_PIPE) {
+      // Interleave two subtiles in groups of four k16 operations.
+      // Each accumulator sees its k16 operations in the original order.
+      uint32_t fragments[2][2][4][4];
 #pragma unroll
-    for (int sub = 0; sub < 2; ++sub) {
-      uint32_t (&A)[8][4] = AQ[ILP ? sub : 0];
-      if constexpr (LAYF) {
-      const int r0 = wg * HALF + sub * 64 + wi * 16 + g;
-      // PAGED: rows r0, r0 + 8 lie in page 2 wg + sub of the slot, at row (r0 % 64)
-      const uint8_t* krow = PAGED ? s_k + (s * 4 + wg * 2 + sub) * PAGE_BYTES + (wi * 16 + g) * ROW_BYTES
-                                  : kb + r0 * ROW_BYTES;
-      const uint4 w0 = *reinterpret_cast<const uint4*>(krow + t * 16);
-      const uint4 w1 = *reinterpret_cast<const uint4*>(krow + 8 * ROW_BYTES + t * 16);
-      const uint8_t* kscb = PAGED ? s_k + (s * 4 + wg * 2 + sub) * PAGE_BYTES + CODE_BYTES / 4 + (wi * 8 + g) * (MX ? 8 : 16)
-                                  : s_ks + s * SC_BYTES + (((wg * 2 + sub) * 4 + wi) * 8 + g) * (MX ? 8 : 16);
-      const uint32_t x0[4] = {w0.x, w0.y, w0.z, w0.w}, x1[4] = {w1.x, w1.y, w1.z, w1.w};
-      uint32_t sv[4];
-      if constexpr (MX) {
-        const uint2 sw = *reinterpret_cast<const uint2*>(kscb);
-        sv[0] = mx_lo(sw.x, negbk), sv[1] = mx_hi(sw.x, negbk), sv[2] = mx_lo(sw.y, negbk), sv[3] = mx_hi(sw.y, negbk);
-      } else {
-        const uint4 sw = *reinterpret_cast<const uint4*>(kscb);
-        sv[0] = sw.x, sv[1] = sw.y, sv[2] = sw.z, sv[3] = sw.w;
-      }
+      for (int kh = 0; kh < 2; ++kh) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const uint32_t a = x0[i], c = x1[i];
-        // (row g, row g+8) scales for k-steps 2i and 2i+1 (NVFP4: groups 2i, 2i+1; MXFP4: group i for both)
-        const uint32_t s0 = MX ? sv[i] : e4m3x2_f16x2(sv[i]), s1 = MX ? sv[i] : e4m3x2_f16x2(sv[i] >> 16);
-        if constexpr (DIAG == 1) {
-          A[2 * i][0] = a, A[2 * i][1] = c, A[2 * i][2] = a ^ s0, A[2 * i][3] = c ^ s0;
-          A[2 * i + 1][0] = a ^ s1, A[2 * i + 1][1] = c ^ s1, A[2 * i + 1][2] = a + c, A[2 * i + 1][3] = c - a;
-        } else if constexpr (BITD) {
-        A[2 * i][0] = hmul2_lo(fA(a), s0);  // row g
-        A[2 * i][1] = hmul2_hi(fA(c), s0);  // row g + 8
-        A[2 * i][2] = hmul2_lo(fB(a), s0);
-        A[2 * i][3] = hmul2_hi(fB(c), s0);
-        A[2 * i + 1][0] = hmul2_lo(fC(a), s1);
-        A[2 * i + 1][1] = hmul2_hi(fC(c), s1);
-        A[2 * i + 1][2] = hmul2_lo(fD(a), s1);
-        A[2 * i + 1][3] = hmul2_hi(fD(c), s1);
-        } else {  // P2: same registers from standard fp4x2 bytes (byte k of the word = slot k)
-          uint32_t ra[4], rc[4];
-          lut4(a, ra);
-          lut4(c, rc);
-          A[2 * i][0] = hmul2_lo(ra[0], s0), A[2 * i][1] = hmul2_hi(rc[0], s0);
-          A[2 * i][2] = hmul2_lo(ra[1], s0), A[2 * i][3] = hmul2_hi(rc[1], s0);
-          A[2 * i + 1][0] = hmul2_lo(ra[2], s1), A[2 * i + 1][1] = hmul2_hi(rc[2], s1);
-          A[2 * i + 1][2] = hmul2_lo(ra[3], s1), A[2 * i + 1][3] = hmul2_hi(rc[3], s1);
+        for (int sub = 0; sub < 2; ++sub) {
+          uint32_t (&A)[4][4] = fragments[kh][sub];
+          const uint8_t* page = s_k + (s * 4 + wg * 2 + sub) * PAGE_BYTES;
+          const uint8_t* rows = page + (wi * 16 + g) * ROW_BYTES + t * 16 + kh * 8;
+          const uint2 code0 = *reinterpret_cast<const uint2*>(rows);
+          const uint2 code1 = *reinterpret_cast<const uint2*>(rows + 8 * ROW_BYTES);
+          const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+              page + CODE_BYTES / 4 + (wi * 8 + g) * 8 + 4 * kh);
+          const uint32_t low[2] = {code0.x, code0.y};
+          const uint32_t high[2] = {code1.x, code1.y};
+          const uint32_t scales[2] = {mx_lo(packed, negbk), mx_hi(packed, negbk)};
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const uint32_t x = low[i], y = high[i], scale = scales[i];
+            A[2 * i][0] = hmul2_lo(fA(x), scale);
+            A[2 * i][1] = hmul2_hi(fA(y), scale);
+            A[2 * i][2] = hmul2_lo(fB(x), scale);
+            A[2 * i][3] = hmul2_hi(fB(y), scale);
+            A[2 * i + 1][0] = hmul2_lo(fC(x), scale);
+            A[2 * i + 1][1] = hmul2_hi(fC(y), scale);
+            A[2 * i + 1][2] = hmul2_lo(fD(x), scale);
+            A[2 * i + 1][3] = hmul2_hi(fD(y), scale);
+          }
+          wg_fence();
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int step = 4 * kh + j;
+            mma_rs(dq[sub], A[j], desc_q + 16 * step, step != 0);
+          }
+          wg_commit();
+          // Drain the previous group before changing its accumulator again.
+          if ((kh | sub) != 0) wg_wait<1>();
         }
       }
-      }  // LAYF
-      if constexpr (DIAG == 2) {
-        uint32_t xr = 0;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) xr ^= A[j][0] ^ A[j][1] ^ A[j][2] ^ A[j][3];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) dq[sub][i] = (float)((xr >> i) & 7) * 1e-3f;
-      } else if constexpr (AREG) {
-      wg_fence();
-#pragma unroll
-      for (int j = 0; j < 8; ++j) mma_rs(dq[sub], A[j], desc_q + 16 * j, j > 0);
-      } else {  // P2: stage the decoded subtile in shared memory, wgmma reads A from there
-        named_bar(2 + wg, 128);  // every warp has waited for the last wgmma that read the tile
-        if constexpr (LAYF) {
-#pragma unroll
-          for (int j = 0; j < 8; ++j) stsm4(stsm_lane + j * 2048, A[j]);
-        } else {
-          const int rs = s * STAGE + wg * HALF + sub * 64;  // first token row of this subtile in the stage buffers
-          stage_nat(std::false_type{}, s_k + rs * ROW_BYTES, s_ks + rs * 8);
-        }
-        fence_proxy_async();
-        named_bar(2 + wg, 128);
-        wg_fence();
-#pragma unroll
-        for (int j = 0; j < 8; ++j) mma_ss<0>(dq[sub], desc_tk + (j * 2048 >> 4), desc_q + 16 * j, j > 0);
-      }
-      wg_commit();
-      if constexpr (!ILP) {
-        wg_wait<0>();
-        qk_scores(sub);
-      }
-    }
-    if constexpr (ILP) {  // 11-11: subtile 1 was reconstructed while subtile 0's wgmmas ran
-      wg_wait<1>();
       qk_scores(0);
       wg_wait<0>();
       qk_scores(1);
+    } else {
+#pragma unroll
+      for (int sub = 0; sub < 2; ++sub) {
+        uint32_t (&A)[8][4] = AQ[ILP ? sub : 0];
+        if constexpr (LAYF) {
+          const int r0 = wg * HALF + sub * 64 + wi * 16 + g;
+          // PAGED: rows r0, r0 + 8 lie in page 2 wg + sub of the slot, at row (r0 % 64)
+          const uint8_t* krow = PAGED ? s_k + (s * 4 + wg * 2 + sub) * PAGE_BYTES + (wi * 16 + g) * ROW_BYTES
+                                      : kb + r0 * ROW_BYTES;
+          const uint4 w0 = *reinterpret_cast<const uint4*>(krow + t * 16);
+          const uint4 w1 = *reinterpret_cast<const uint4*>(krow + 8 * ROW_BYTES + t * 16);
+          const uint8_t* kscb = PAGED ? s_k + (s * 4 + wg * 2 + sub) * PAGE_BYTES + CODE_BYTES / 4 + (wi * 8 + g) * (MX ? 8 : 16)
+                                      : s_ks + s * SC_BYTES + (((wg * 2 + sub) * 4 + wi) * 8 + g) * (MX ? 8 : 16);
+          const uint32_t x0[4] = {w0.x, w0.y, w0.z, w0.w}, x1[4] = {w1.x, w1.y, w1.z, w1.w};
+          uint32_t sv[4];
+          if constexpr (MX) {
+            const uint2 sw = *reinterpret_cast<const uint2*>(kscb);
+            sv[0] = mx_lo(sw.x, negbk), sv[1] = mx_hi(sw.x, negbk), sv[2] = mx_lo(sw.y, negbk), sv[3] = mx_hi(sw.y, negbk);
+          } else {
+            const uint4 sw = *reinterpret_cast<const uint4*>(kscb);
+            sv[0] = sw.x, sv[1] = sw.y, sv[2] = sw.z, sv[3] = sw.w;
+          }
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const uint32_t a = x0[i], c = x1[i];
+            // (row g, row g+8) scales for k-steps 2i and 2i+1 (NVFP4: groups 2i, 2i+1; MXFP4: group i for both)
+            const uint32_t s0 = MX ? sv[i] : e4m3x2_f16x2(sv[i]), s1 = MX ? sv[i] : e4m3x2_f16x2(sv[i] >> 16);
+            if constexpr (DIAG == 1) {
+              A[2 * i][0] = a, A[2 * i][1] = c, A[2 * i][2] = a ^ s0, A[2 * i][3] = c ^ s0;
+              A[2 * i + 1][0] = a ^ s1, A[2 * i + 1][1] = c ^ s1, A[2 * i + 1][2] = a + c, A[2 * i + 1][3] = c - a;
+            } else if constexpr (BITD) {
+              A[2 * i][0] = hmul2_lo(fA(a), s0);  // row g
+              A[2 * i][1] = hmul2_hi(fA(c), s0);  // row g + 8
+              A[2 * i][2] = hmul2_lo(fB(a), s0);
+              A[2 * i][3] = hmul2_hi(fB(c), s0);
+              A[2 * i + 1][0] = hmul2_lo(fC(a), s1);
+              A[2 * i + 1][1] = hmul2_hi(fC(c), s1);
+              A[2 * i + 1][2] = hmul2_lo(fD(a), s1);
+              A[2 * i + 1][3] = hmul2_hi(fD(c), s1);
+            } else {  // P2: same registers from standard fp4x2 bytes (byte k of the word = slot k)
+              uint32_t ra[4], rc[4];
+              lut4(a, ra);
+              lut4(c, rc);
+              A[2 * i][0] = hmul2_lo(ra[0], s0), A[2 * i][1] = hmul2_hi(rc[0], s0);
+              A[2 * i][2] = hmul2_lo(ra[1], s0), A[2 * i][3] = hmul2_hi(rc[1], s0);
+              A[2 * i + 1][0] = hmul2_lo(ra[2], s1), A[2 * i + 1][1] = hmul2_hi(rc[2], s1);
+              A[2 * i + 1][2] = hmul2_lo(ra[3], s1), A[2 * i + 1][3] = hmul2_hi(rc[3], s1);
+            }
+          }
+        }  // LAYF
+        if constexpr (DIAG == 2) {
+          uint32_t xr = 0;
+#pragma unroll
+          for (int j = 0; j < 8; ++j) xr ^= A[j][0] ^ A[j][1] ^ A[j][2] ^ A[j][3];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) dq[sub][i] = (float)((xr >> i) & 7) * 1e-3f;
+        } else if constexpr (AREG) {
+          wg_fence();
+#pragma unroll
+          for (int j = 0; j < 8; ++j) mma_rs(dq[sub], A[j], desc_q + 16 * j, j > 0);
+        } else {  // P2: stage the decoded subtile in shared memory, wgmma reads A from there
+          named_bar(2 + wg, 128);  // every warp has waited for the last wgmma that read the tile
+          if constexpr (LAYF) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) stsm4(stsm_lane + j * 2048, A[j]);
+          } else {
+            const int rs = s * STAGE + wg * HALF + sub * 64;  // first token row of this subtile in the stage buffers
+            stage_nat(std::false_type{}, s_k + rs * ROW_BYTES, s_ks + rs * 8);
+          }
+          fence_proxy_async();
+          named_bar(2 + wg, 128);
+          wg_fence();
+#pragma unroll
+          for (int j = 0; j < 8; ++j) mma_ss<0>(dq[sub], desc_tk + (j * 2048 >> 4), desc_q + 16 * j, j > 0);
+        }
+        wg_commit();
+        if constexpr (!ILP) {
+          wg_wait<0>();
+          qk_scores(sub);
+        }
+      }
+      if constexpr (ILP) {  // 11-11: subtile 1 was reconstructed while subtile 0's wgmmas ran
+        wg_wait<1>();
+        qk_scores(0);
+        wg_wait<0>();
+        qk_scores(1);
+      }
     }
 
     // ---- per-warpgroup max per head
@@ -465,6 +525,25 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
     }
     float* wm = s_wmax + (((NST % 2 == 0) ? (s & 1) : (it & 1)) * 2 + wg) * (4 * G);
     if (g == 0 && (G == 8 || t < 2)) wm[wi * G + hb] = xa, wm[wi * G + hb + 1] = xb;
+    uint2* wg_v_scales = nullptr;
+    if constexpr (H20_MX) {
+      // Expand each packed V scale word once per stage. The warpgroup
+      // barrier publishes the two FP16x2 values to its PV consumers.
+      constexpr int WORDS_PER_PAGE = SCQ / sizeof(uint32_t);
+      auto* expanded = reinterpret_cast<uint2*>(empty + NST);
+      wg_v_scales = expanded + (s * 2 + wg) * HALF;
+      const int word = wi * 32 + lane;
+      const int page_in_stage = wg * 2 + word / WORDS_PER_PAGE;
+      const int word_in_page = word % WORDS_PER_PAGE;
+      const uint8_t* page = s_k + (s * 4 + page_in_stage) * PAGE_BYTES;
+      const auto* packed = reinterpret_cast<const uint32_t*>(page + CODE_BYTES / 2 + SCQ);
+      uint2 scales{};
+      if (!tail || tbase + page_in_stage * 64 < len) {
+        const uint32_t bits = packed[word_in_page];
+        scales = make_uint2(mx_lo(bits, negbv), mx_hi(bits, negbv));
+      }
+      wg_v_scales[word] = scales;
+    }
     named_bar(2 + wg, 128);
     xa = fmaxf(fmaxf(wm[hb], wm[G + hb]), fmaxf(wm[2 * G + hb], wm[3 * G + hb]));
     xb = fmaxf(fmaxf(wm[hb + 1], wm[G + hb + 1]), fmaxf(wm[2 * G + hb + 1], wm[3 * G + hb + 1]));
@@ -518,13 +597,23 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
                   : vb + ((((kh * 2 + mt) * 4 + wi) * 32 + lane) * 16));
         const int vsi = MX ? ((((kh * 2 + mt) * 2 + wi / 2) * 4 + t) * 16) : ((((kh * 2 + mt) * 4 + wi) * 4 + t) * 16);
         const int vsp = MX ? (((mt * 2 + wi / 2) * 4 + t) * 16) : (((mt * 4 + wi) * 4 + t) * 16);
-        const uint4 vs = *reinterpret_cast<const uint4*>(PAGED ? vpg + CODE_BYTES / 2 + SCQ + vsp : vsb + vsi);
+        uint4 vs{};
+        if constexpr (!H20_MX) {
+          vs = *reinterpret_cast<const uint4*>(PAGED ? vpg + CODE_BYTES / 2 + SCQ + vsp : vsb + vsi);
+        }
         const uint32_t x[4] = {w.x, w.y, w.z, w.w}, sv[4] = {vs.x, vs.y, vs.z, vs.w};
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
           // tokens (2t, 2t+1) and (2t+8, 2t+9)
-          const uint32_t sA = MX ? mx_lo(sv[kk], negbv) : e4m3x2_f16x2(sv[kk]);
-          const uint32_t sB = MX ? mx_hi(sv[kk], negbv) : e4m3x2_f16x2(sv[kk] >> 16);
+          uint2 scales;
+          if constexpr (H20_MX) {
+            scales = wg_v_scales[kh * (SCQ / sizeof(uint32_t)) + vsp / sizeof(uint32_t) + kk];
+          } else if constexpr (MX) {
+            scales = make_uint2(mx_lo(sv[kk], negbv), mx_hi(sv[kk], negbv));
+          } else {
+            scales = make_uint2(e4m3x2_f16x2(sv[kk]), e4m3x2_f16x2(sv[kk] >> 16));
+          }
+          const uint32_t sA = scales.x, sB = scales.y;
           if constexpr (DIAG == 1) {
             A[kk][mt][0] = x[kk], A[kk][mt][1] = x[kk] ^ sA, A[kk][mt][2] = x[kk] ^ sB, A[kk][mt][3] = sA + sB;
           } else if constexpr (BITD) {
@@ -557,6 +646,22 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
         for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
           for (int i = 0; i < 4; ++i) Os[mt][i] = (kh ? Os[mt][i] : 0.f) + (float)((xr >> (i + mt)) & 7) * 1e-3f;
+      } else if constexpr (H20_MX) {
+        // Each warp already owns the m16k16 V fragment and corresponding O rows.
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+          const __half* pp = Pw + 128 * (4 * kh + kk) + 8 * g + 2 * t;
+          const uint32_t b0 = *reinterpret_cast<const uint32_t*>(pp);
+          const uint32_t b1 = *reinterpret_cast<const uint32_t*>(pp + 64);
+#pragma unroll
+          for (int mt = 0; mt < 2; ++mt) {
+            if ((kh | kk) == 0) {
+#pragma unroll
+              for (int i = 0; i < 4; ++i) Os[mt][i] = 0.f;
+            }
+            mma_pv_sync(Os[mt], A[kk][mt], b0, b1);
+          }
+        }
       } else if constexpr (AREG) {
       wg_fence();
 #pragma unroll
@@ -587,14 +692,18 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
               mma_ss<1>(Os[mt], desc_tv + ((kk * 2 + mt) * 2048 >> 4), desc_p + 16 * (4 * kh + kk), (kh | kk) != 0);
           }
       }
-      wg_commit();
-      if constexpr (!ILP) wg_wait<0>();
+      if constexpr (!H20_MX) {
+        wg_commit();
+        if constexpr (!ILP) wg_wait<0>();
+      }
     }
     if constexpr (ILP) wg_wait<0>();
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
+      if constexpr (!H20_MX) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) fence_operand(Os[mt][i]);
+        for (int i = 0; i < 4; ++i) fence_operand(Os[mt][i]);
+      }
       O[mt][0] = O[mt][0] * aa + Os[mt][0], O[mt][1] = O[mt][1] * ab + Os[mt][1];
       O[mt][2] = O[mt][2] * aa + Os[mt][2], O[mt][3] = O[mt][3] * ab + Os[mt][3];
     }
@@ -713,15 +822,15 @@ void launch_abl(const torch::Tensor& kp, const torch::Tensor& ksc, const torch::
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "decode_fp4_abl launch failed");
 }
 
-template <bool MX, int DIAG = 0, int G = 4>
+template <bool MX, int DIAG = 0, int G = 4, bool H20_MX = false>
 void launch_paged(const torch::Tensor& pages, const torch::Tensor& block_table, const torch::Tensor& seq_lens,
                   const torch::Tensor& qh, torch::Tensor& out_o, torch::Tensor& out_ml, int splits, float score_mul,
                   float out_mul, uint32_t negbk, uint32_t negbv) {
   constexpr int NST = 2;
   const int B = seq_lens.size(0), max_pages = block_table.size(1);
   const int HKV = DIAG == 5 ? pages.size(0) : pages.size(1), npool = DIAG == 5 ? pages.size(1) : 0;
-  constexpr size_t smem = smem_bytes<NST, MX, G>();
-  auto kern = decode_nvfp4_kernel<NST, MX, false, DIAG, true, G>;
+  constexpr size_t smem = smem_bytes<NST, MX, G>() + (H20_MX ? NST * STAGE * sizeof(uint2) : 0);
+  auto kern = decode_nvfp4_kernel<NST, MX, false, DIAG, true, G, 7, H20_MX>;
   static bool configured = false;
   if (!configured) {
     TORCH_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess);
@@ -790,6 +899,15 @@ std::vector<torch::Tensor> decode_fp4_paged(torch::Tensor pages, torch::Tensor b
   auto out_ml = torch::empty({B, HKV, splits, gqa, 2}, qh.options().dtype(torch::kFloat));
   const float sm = (float)score_mul, om = (float)out_mul;
   const uint32_t bk = (uint32_t)negbk, bv = (uint32_t)negbv;
+  // H20's MXFP4 schedule uses the existing KV layout and split boundaries.
+  if (mx && diag == 0 && std::string_view(at::cuda::getDeviceProperties(pages.get_device())->name) == "NVIDIA H20") {
+    if (gqa == 8) {
+      launch_paged<true, 0, 8, true>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv);
+    } else {
+      launch_paged<true, 0, 4, true>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv);
+    }
+    return {out_o, out_ml};
+  }
 #define KV4_PAGED(MXV, DG) launch_paged<MXV, DG>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv)
   if (gqa == 8) { if (mx) launch_paged<true, 0, 8>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv);
                   else launch_paged<false, 0, 8>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv); }
