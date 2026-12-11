@@ -199,6 +199,67 @@ def test_h800_mxfp4_decode_into_padded_output(heads, splits):
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("heads", (4, 7))
+def test_h800_mxfp4_adaptive_split_tracks_graph_lengths(heads):
+    torch.manual_seed(113)
+    hkv, cutoff = 4, 32768
+    cache, scale = _cache(hkv, (cutoff + 129,), 528)
+    pages, table, lens = cache
+    query = torch.randn(1, hkv * heads, 128, dtype=torch.bfloat16, device="cuda")
+    padded = torch.full((3, hkv * heads, 128), -53.0, dtype=torch.bfloat16, device="cuda")
+    target = padded[1:2]
+    decoder, merger = decode_fp4.ext(), merge.ext()
+
+    def adaptive():
+        partials = decoder.decode_mxfp4_paged_adaptive_split_q(*cache, query, *scale, heads, cutoff)
+        assert partials is not None
+        assert merger.merge_mxfp4_adaptive(*partials, lens, heads, cutoff, target) is not None
+
+    def fixed(length):
+        splits = 16 if length < cutoff else 32
+        partials = decoder.decode_mxfp4_paged_q(*cache, query, *scale, splits, heads)
+        return merger.merge_mxfp4(*partials, heads)
+
+    adaptive()
+    _check(target, fixed(cutoff + 129), torch.int16)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        adaptive()
+    for length in (257, cutoff - 1, cutoff, cutoff + 1, 4095, cutoff + 129):
+        lens.fill_(length)
+        query.mul_(0.9375)
+        graph.replay()
+        _check(target, fixed(length), torch.int16)
+    assert (padded[0] == -53.0).all() and (padded[2] == -53.0).all()
+
+    narrow = table[:, :511].contiguous()
+    assert decoder.decode_mxfp4_paged_adaptive_split_q(pages, narrow, lens, query, *scale, heads, cutoff) is None
+
+    storage = torch.empty(1 + target.numel() // 2, dtype=torch.int32, device="cuda")
+    aliased_lengths = storage[:1]
+    aliased_lengths.copy_(lens)
+    aliased_output = storage.view(torch.bfloat16)[2:].view_as(target)
+    partials = decoder.decode_mxfp4_paged_adaptive_split_q(
+        pages, table, aliased_lengths, query, *scale, heads, cutoff
+    )
+    assert merger.merge_mxfp4_adaptive(*partials, aliased_lengths, heads, cutoff, aliased_output) is None
+
+
+def test_h800_mxfp4_four_split_merge():
+    torch.manual_seed(128)
+    b, hkv, heads = 16, 4, 7
+    partials = torch.randn(b, hkv, 4, 8, 128, device="cuda")
+    stats = torch.randn(b, hkv, 4, 8, 2, device="cuda")
+    stats[..., 1].abs_()
+    stats[::3, :, -1, :, 0] = -torch.inf
+    stats[::3, :, -1, :, 1] = 0
+    merger = merge.ext()
+    expected = merger.merge(partials, stats).view(b, hkv, 8, 128)[:, :, :heads]
+    result = merger.merge_mxfp4(partials, stats, heads)
+    _check(result, expected.reshape(b, hkv * heads, 128), torch.int16)
+
+
+@torch.inference_mode()
 @pytest.mark.parametrize("heads", (3, 7))
 @pytest.mark.parametrize("qkv_view", (False, True))
 def test_h800_mxfp4_fused_query_and_merge(heads, qkv_view):

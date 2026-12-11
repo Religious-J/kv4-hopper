@@ -37,6 +37,9 @@ MAP_SIZE = 1 << 18  # block ids covered by the sink map (16.7M tokens at 64 per 
 
 
 _MAX_SPLITS = int(os.environ.get("KV4_MAX_SPLITS", "16"))
+# The opt-in adds parallelism at long context, with the rounding of 32 splits.
+_H800_ADAPTIVE_SPLIT = os.environ.get("KV4_H800_ADAPTIVE_SPLIT") == "1"
+_H800_ADAPTIVE_CUTOFF = 32768
 # 11-22 (docs/smallbatch_merge_log.md): the sink merge runs with its splits spread over warps (merge.cu
 # merge_sink_pool_v2_kernel, KV4_MERGE_WARPS warps at most, default 8). Default since 11-22 (KV4_MERGE=v2, check jobs
 # 12073147 / 12073148 / 12074215); KV4_MERGE=v1 = the old serial kernel (merge_sink_pool_kernel).
@@ -289,6 +292,22 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
         return super().forward(layer, query, key, value, kv_cache, attn_metadata,
                                output, output_scale, output_block_scale)
 
+    def _decode_mxfp4_adaptive(self, decoder, merger, query, pages, metadata,
+                               splits, groups, output=None):
+        table = metadata.block_table
+        if (splits != 16 or query.shape[0] != 1 or self.num_kv_heads != 4
+                or groups not in (4, 7) or table.shape[1] < 512):
+            return None
+        decode = getattr(decoder, "decode_mxfp4_paged_adaptive_split_q", None)
+        finish = getattr(merger, "merge_mxfp4_adaptive", None)
+        if decode is None or finish is None:
+            return None
+        lens = metadata.seq_lens
+        partials = decode(pages, table, lens, query, *self._kv4_args, groups, _H800_ADAPTIVE_CUTOFF)
+        if partials is None:
+            return None
+        return finish(*partials, lens, groups, _H800_ADAPTIVE_CUTOFF, output)
+
     def _decode_mxfp4_into(self, query, kv_cache, metadata, output):
         from kv4_hopper.cuda import decode_fp4, merge
 
@@ -305,6 +324,12 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
                 return False
             return decode(self._kv4_pages(kv_cache), metadata.block_table, metadata.seq_lens,
                           query, *self._kv4_args, groups, output)
+
+        if _H800_ADAPTIVE_SPLIT:
+            out = self._decode_mxfp4_adaptive(
+                decoder, merge.ext(), query, self._kv4_pages(kv_cache), metadata, splits, groups, output)
+            if out is not None:
+                return True
 
         compact = groups not in (4, 8) or (splits == 16 and b * self.num_heads <= 64)
         if compact and splits > 32:
@@ -379,6 +404,11 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
                         if out is not None:
                             return out
                 else:
+                    if _H800_ADAPTIVE_SPLIT:
+                        out = self._decode_mxfp4_adaptive(decoder, mg.ext(), query, pages,
+                                                          attn_metadata, splits, g)
+                        if out is not None:
+                            return out
                     decode_q = getattr(decoder, "decode_mxfp4_paged_q", None)
                     if decode_q is not None:
                         partials = decode_q(pages, attn_metadata.block_table, attn_metadata.seq_lens,

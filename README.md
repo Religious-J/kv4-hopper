@@ -105,9 +105,16 @@ evicting streamed KV pages based on the sequence lengths seen by the kernel.
 The H800 MXFP4 cache writer reads K and V projection views directly and quantizes
 them in separate CTAs for small updates. Larger strided updates combine the V bits
 that share a word before issuing atomics. The split merge uses four CTAs per head
-when few query heads share sixteen KV splits. For a single request, the merge can start
-before the decode finishes and waits for the partials before reading them.
-In pure BF16 decode batches, the final kernel can write into the output buffer supplied by vLLM.
+when few query heads share sixteen KV splits. For a single request with up to four KV
+heads, the merge can start before the decode finishes and waits for the partials before
+reading them. In pure BF16 decode batches, the final kernel can write into the output
+buffer supplied by vLLM.
+
+Set `KV4_H800_ADAPTIVE_SPLIT=1` to allow 32 splits for single-request BF16 decode
+with four KV heads and four or seven query heads per KV head. The path uses 16 splits
+below 32,768 tokens. It applies when the normal split heuristic selects 16 splits
+and the page table can hold at least 32,768 tokens. The policy is off by default
+because changing the split count can change BF16 rounding on long requests.
 
 ## Layout
 

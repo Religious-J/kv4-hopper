@@ -32,10 +32,11 @@ __global__ void __launch_bounds__(D) merge_kernel(const float* __restrict__ o, c
 
 // One warp merges a head. Each lane owns four adjacent output dimensions
 // and publishes one split's weight to the other lanes.
-template <int WARPS>
+template <int WARPS, int FIXED_SPLITS = 0>
 __global__ void __launch_bounds__(WARPS * 32) merge_mxfp4_warp(
     const float* __restrict__ o, const float* __restrict__ ml, __nv_bfloat16* __restrict__ out,
-    int splits, int padded_heads, int live_heads, int64_t total_heads) {
+    int split_count, int padded_heads, int live_heads, int64_t total_heads) {
+  const int splits = FIXED_SPLITS == 0 ? split_count : FIXED_SPLITS;
   constexpr unsigned MASK = 0xffffffffu;
   const int lane = threadIdx.x & 31;
   const int64_t head = static_cast<int64_t>(blockIdx.x) * WARPS + threadIdx.x / 32;
@@ -45,7 +46,7 @@ __global__ void __launch_bounds__(WARPS * 32) merge_mxfp4_warp(
   const float m = lane < splits ? stats[lane * 2 * padded_heads] : -INFINITY;
   float maximum = m;
 #pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
+  for (int offset = FIXED_SPLITS == 0 ? 16 : FIXED_SPLITS / 2; offset > 0; offset >>= 1) {
     maximum = fmaxf(maximum, __shfl_xor_sync(MASK, maximum, offset));
   }
   const float w = lane < splits ? exp2f(m - maximum) * stats[lane * 2 * padded_heads + 1] : 0.f;
@@ -68,15 +69,14 @@ __global__ void __launch_bounds__(WARPS * 32) merge_mxfp4_warp(
 
 // Keep all 16 split contributions in their original order. Four CTAs
 // per head expose more parallel work when the decode has few query heads.
-template <bool WAIT_FOR_DECODE = false>
-__global__ void __launch_bounds__(32) merge_mxfp4_small_split16(
+template <int SPLITS, int LAYOUT_SPLITS, bool WAIT_FOR_DECODE = false>
+__device__ __forceinline__ void merge_mxfp4_small(
     const float* __restrict__ o, const float* __restrict__ ml, __nv_bfloat16* __restrict__ out,
     int padded_heads, int live_heads) {
-  constexpr int SPLITS = 16;
   constexpr unsigned MASK = 0xffffffffu;
   const int lane = threadIdx.x, bh = blockIdx.x;
   const int head = blockIdx.y / 4, dim = blockIdx.y % 4 * 32 + lane;
-  const size_t row = (static_cast<size_t>(bh) * SPLITS * padded_heads + head);
+  const size_t row = static_cast<size_t>(bh) * LAYOUT_SPLITS * padded_heads + head;
   const float* stats = ml + row * 2;
   if constexpr (WAIT_FOR_DECODE) cudaGridDependencySynchronize();
   const float m = lane < SPLITS ? stats[2 * lane * padded_heads] : -INFINITY;
@@ -94,6 +94,22 @@ __global__ void __launch_bounds__(32) merge_mxfp4_small_split16(
     den += weight;
   }
   out[(static_cast<size_t>(bh) * live_heads + head) * D + dim] = __float2bfloat16(num / den);
+}
+
+template <bool WAIT_FOR_DECODE, bool ADAPTIVE_SPLIT = false>
+__global__ void __launch_bounds__(32) merge_mxfp4_small_split16(
+    const float* __restrict__ o, const float* __restrict__ ml, __nv_bfloat16* __restrict__ out,
+    int padded_heads, int live_heads, const int* lens, int split_cutoff) {
+  if constexpr (ADAPTIVE_SPLIT) {
+    static_assert(WAIT_FOR_DECODE);
+    cudaGridDependencySynchronize();
+    if (lens[0] >= split_cutoff)
+      merge_mxfp4_small<32, 32>(o, ml, out, padded_heads, live_heads);
+    else
+      merge_mxfp4_small<16, 32>(o, ml, out, padded_heads, live_heads);
+  } else {
+    merge_mxfp4_small<16, 16, WAIT_FOR_DECODE>(o, ml, out, padded_heads, live_heads);
+  }
 }
 
 // Attention sink in BF16 (11-11): the first `ns` tokens of each sequence are not in the 4-bit cache; they are kept in
@@ -563,21 +579,30 @@ static torch::Tensor merge_with_output(torch::Tensor o, torch::Tensor ml, torch:
 
 
 static std::optional<torch::Tensor> merge_mxfp4_with_output(
-    torch::Tensor o, torch::Tensor ml, int64_t heads, torch::Tensor out = {}) {
+    torch::Tensor o, torch::Tensor ml, int64_t heads, torch::Tensor out = {},
+    torch::Tensor lens = {}, int split_cutoff = 0) {
   TORCH_CHECK(o.is_cuda() && o.is_contiguous() && o.dim() == 5 && o.size(4) == D &&
               (o.size(3) == 4 || o.size(3) == 8) && o.scalar_type() == torch::kFloat32);
   if (std::string_view(at::cuda::getDeviceProperties(o.get_device())->name) != "NVIDIA H800" ||
       o.size(2) > 32 || reinterpret_cast<uintptr_t>(o.data_ptr()) % alignof(float4) != 0) return std::nullopt;
   check_mxfp4_stats(o, ml);
   TORCH_CHECK(heads >= 1 && heads <= o.size(3) && o.size(2) > 0);
+  const bool adaptive = lens.defined();
+  if (adaptive) {
+    TORCH_CHECK((heads == 4 || heads == 7) && o.size(0) == 1 && o.size(1) == 4 &&
+                o.size(2) == 32 && lens.device() == o.device() && lens.is_contiguous() &&
+                lens.scalar_type() == torch::kInt && lens.dim() == 1 && lens.size(0) == 1 &&
+                split_cutoff > 0, "invalid H800 MXFP4 adaptive split metadata");
+    if (out.defined() && out.is_alias_of(lens)) return std::nullopt;
+  }
   out = merge_output(o, ml, heads, out);
   const int64_t n = out.numel() / D;
   if (n == 0) return out;
   auto* ptr = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
   auto st = at::cuda::getCurrentCUDAStream();
-  if (o.size(2) == 16 && n <= 64) {
+  if (adaptive || (o.size(2) == 16 && n <= 64)) {
     const dim3 grid(o.size(0) * o.size(1), heads * 4);
-    if (o.size(0) == 1) {
+    if (o.size(0) == 1 && o.size(1) <= 4) {
       cudaLaunchAttribute attr{};
       attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
       attr.val.programmaticStreamSerializationAllowed = 1;
@@ -587,12 +612,14 @@ static std::optional<torch::Tensor> merge_mxfp4_with_output(
       config.stream = st;
       config.attrs = &attr;
       config.numAttrs = 1;
-      const auto result = cudaLaunchKernelEx(&config, merge_mxfp4_small_split16<true>,
-          o.data_ptr<float>(), ml.data_ptr<float>(), ptr, static_cast<int>(o.size(3)), static_cast<int>(heads));
+      auto kernel = adaptive ? merge_mxfp4_small_split16<true, true> : merge_mxfp4_small_split16<true>;
+      const auto result = cudaLaunchKernelEx(&config, kernel, o.data_ptr<float>(), ml.data_ptr<float>(),
+          ptr, static_cast<int>(o.size(3)), static_cast<int>(heads),
+          adaptive ? lens.data_ptr<int>() : nullptr, split_cutoff);
       TORCH_CHECK(result == cudaSuccess, "small split-16 programmatic merge failed: ", cudaGetErrorString(result));
     } else {
       merge_mxfp4_small_split16<false><<<grid, 32, 0, st>>>(
-          o.data_ptr<float>(), ml.data_ptr<float>(), ptr, o.size(3), heads);
+          o.data_ptr<float>(), ml.data_ptr<float>(), ptr, o.size(3), heads, nullptr, 0);
       TORCH_CHECK(cudaGetLastError() == cudaSuccess, "small split-16 merge launch failed");
     }
     return out;
@@ -602,8 +629,14 @@ static std::optional<torch::Tensor> merge_mxfp4_with_output(
     merge_mxfp4_warp<W><<<(n + W - 1) / W, W * 32, 0, st>>>(
         o.data_ptr<float>(), ml.data_ptr<float>(), ptr, o.size(2), o.size(3), heads, n);
   };
-  if (n < 512) launch(std::integral_constant<int, 1>{});
-  else launch(std::integral_constant<int, 4>{});
+  if (o.size(2) == 4 && n >= 256 && n < 512) {
+    merge_mxfp4_warp<2, 4><<<(n + 1) / 2, 64, 0, st>>>(
+        o.data_ptr<float>(), ml.data_ptr<float>(), ptr, 4, o.size(3), heads, n);
+  } else if (n < 512) {
+    launch(std::integral_constant<int, 1>{});
+  } else {
+    launch(std::integral_constant<int, 4>{});
+  }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "merge_mxfp4 launch failed");
   return out;
 }
@@ -706,6 +739,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           merge_with_output(o, ml, out);
           return true;
         }, "Write split-KV H800 MXFP4 merge directly into the output buffer");
+  m.def("merge_mxfp4_adaptive",
+        [](torch::Tensor o, torch::Tensor ml, torch::Tensor lens, int64_t heads,
+           int split_cutoff, std::optional<torch::Tensor> out) {
+          return merge_mxfp4_with_output(o, ml, heads, out.value_or(torch::Tensor()), lens, split_cutoff);
+        }, py::arg("o"), py::arg("ml"), py::arg("lens"), py::arg("heads"),
+        py::arg("split_cutoff"), py::arg("out") = py::none());
   m.def("merge_sink", &merge_sink, "split-KV merge plus BF16 sink tokens -> (B, HQ, 128) bf16");
   m.def("merge_sink_pool", &merge_sink_pool, "split-KV merge with per-sequence BF16 sinks from pools (vLLM plugin)");
   m.def("merge_sink_pool_f32", &merge_sink_pool_f32, "merge_sink_pool with an fp32 output (tests)");
