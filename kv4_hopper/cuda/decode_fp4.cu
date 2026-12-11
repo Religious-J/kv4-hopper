@@ -1108,7 +1108,7 @@ std::optional<torch::Tensor> decode_mxfp4_paged_single(torch::Tensor pages, torc
     launch_paged<true, 0, 4, false, true, true, PREP_QUERY>(pages, block_table, seq_lens, qh, out, unused, 1, sm, om, bk, bv, live_heads);
   } else if (live_heads <= 4) {
     launch_paged<true, 0, 4, false, false, true, PREP_QUERY>(pages, block_table, seq_lens, qh, out, unused, 1, sm, om, bk, bv, live_heads);
-  } else if (aligned && block_table.size(1) <= H800_GQA8_MAX_PAGES_PER_SPLIT) {
+  } else if (aligned && (PREP_QUERY || block_table.size(1) <= H800_GQA8_MAX_PAGES_PER_SPLIT)) {
     launch_paged<true, 0, 8, false, true, true, PREP_QUERY>(pages, block_table, seq_lens, qh, out, unused, 1, sm, om, bk, bv, live_heads);
   } else {
     launch_paged<true, 0, 8, false, false, true, PREP_QUERY>(pages, block_table, seq_lens, qh, out, unused, 1, sm, om, bk, bv, live_heads);
@@ -1134,11 +1134,8 @@ std::optional<std::vector<torch::Tensor>> decode_mxfp4_paged_q(torch::Tensor pag
   if (G == 4) {
     launch_paged<true, 0, 4, false, true, false, true>(
         pages, block_table, seq_lens, q, out_o, out_ml, splits, sm, om, bk, bv, live_heads);
-  } else if (block_table.size(1) <= H800_GQA8_MAX_PAGES_PER_SPLIT * splits) {
-    launch_paged<true, 0, 8, false, true, false, true>(
-        pages, block_table, seq_lens, q, out_o, out_ml, splits, sm, om, bk, bv, live_heads);
   } else {
-    launch_paged<true, 0, 8, false, false, false, true>(
+    launch_paged<true, 0, 8, false, true, false, true>(
         pages, block_table, seq_lens, q, out_o, out_ml, splits, sm, om, bk, bv, live_heads);
   }
   return std::vector<torch::Tensor>{out_o, out_ml};

@@ -14,14 +14,13 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _cache(hkv):
-    lengths = (1, 65, 258, 513)
+def _cache(hkv, lengths, table_pages):
     lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
     counts = [(n + 63) // 64 for n in lengths]
     page_count = sum(counts) + 1
     pages = torch.full((page_count, hkv, 8704), 255, dtype=torch.uint8, device="cuda")
     ids = torch.randperm(page_count, dtype=torch.int32, device="cuda")
-    table = ids[-1].expand(len(lengths), max(counts)).clone()
+    table = ids[-1].expand(len(lengths), max(table_pages, max(counts))).clone()
     store = StoreMXFP4("cuda", rot_k=True, c=0.156)
     offset = 0
     for row, (length, count) in enumerate(zip(lengths, counts)):
@@ -46,7 +45,8 @@ def _check(actual, expected, bit_dtype):
 def test_h800_mxfp4_fused_query_and_merge(heads, qkv_view):
     torch.manual_seed(71)
     hkv = 4
-    cache, scale = _cache(hkv)
+    longest = 4353 if qkv_view else 513
+    cache, scale = _cache(hkv, (1, 65, 258, longest), 256 if qkv_view else 0)
     projection_heads = heads + 2 if qkv_view else heads
     projection = torch.randn(4, hkv * projection_heads, 128, dtype=torch.bfloat16, device="cuda")
     query = projection[:, : hkv * heads]
@@ -80,7 +80,8 @@ def test_h800_mxfp4_fused_query_and_merge(heads, qkv_view):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         result = fused()
-    cache[2].copy_(torch.tensor((1, 0, 129, 512), device="cuda", dtype=torch.int32))
+    replay_lengths = (1, 0, 129, 4096 if qkv_view else 512)
+    cache[2].copy_(torch.tensor(replay_lengths, device="cuda", dtype=torch.int32))
     query.mul_(0.5)
     graph.replay()
     check(result)
