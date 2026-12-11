@@ -97,7 +97,7 @@ schedule when the page table bounds each split to 4096 tokens.
 The sink-free vLLM path also rotates BF16 queries in the decode kernel. A single split
 writes the final BF16 result directly. QKV projection views with contiguous head
 dimensions can use the fused query path without a copy. The split merge can write only
-the live query heads. The four-head kernel reuses expanded V scales and uses
+the live query heads. The H800 prefetch kernels reuse expanded V scales and use
 warp-level FP16 MMA for PV. Near the L2 capacity crossover, the producer prioritizes
 evicting streamed KV pages based on the sequence lengths seen by the kernel.
 

@@ -220,7 +220,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
   static_assert(!MERGE_SINGLE || (PAGED && MX && DIAG == 0 && ABL == 7 && !ILP && !H20_MX));
   static_assert(!PREP_QUERY || (PAGED && MX && DIAG == 0 && ABL == 7 && !ILP && !H20_MX));
   constexpr bool QK_HALF_PIPE = H20_MX && G == 4;
-  constexpr bool WARP_PV = H20_MX || (H800_MX && G == 4);
+  constexpr bool WARP_PV = H20_MX || H800_MX;
 
   const int split = blockIdx.x, h = blockIdx.y, b = blockIdx.z, splits = gridDim.x;
   const int tok_per = S / splits, tok0 = split * tok_per;
@@ -951,7 +951,7 @@ void launch_paged(const torch::Tensor& pages, const torch::Tensor& block_table, 
   constexpr int NST = 2;
   const int B = seq_lens.size(0), max_pages = block_table.size(1);
   const int HKV = DIAG == 5 ? pages.size(0) : pages.size(1), npool = DIAG == 5 ? pages.size(1) : 0;
-  constexpr size_t smem = smem_bytes<NST, MX, G>() + (H20_MX || (H800_MX && G == 4) ? NST * STAGE * sizeof(uint2) : 0);
+  constexpr size_t smem = smem_bytes<NST, MX, G>() + (H20_MX || H800_MX ? NST * STAGE * sizeof(uint2) : 0);
   auto kern = decode_nvfp4_kernel<NST, MX, false, DIAG, true, G, 7, H20_MX, H800_MX, MERGE_SINGLE, PREP_QUERY>;
   static bool configured = false;
   if (!configured) {
