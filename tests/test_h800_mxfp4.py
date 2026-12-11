@@ -1,0 +1,86 @@
+"""Bitwise regression checks for the H800 MXFP4 CUDA Graph paths."""
+
+import math
+
+import pytest
+import torch
+
+from kv4_hopper.cuda import decode_fp4, merge
+from kv4_hopper.cuda.store_fp4 import StoreMXFP4
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_name() != "NVIDIA H800",
+    reason="requires the H800 MXFP4 dispatch",
+)
+
+
+def _cache(hkv):
+    lengths = (1, 65, 258, 513)
+    lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    counts = [(n + 63) // 64 for n in lengths]
+    page_count = sum(counts) + 1
+    pages = torch.full((page_count, hkv, 8704), 255, dtype=torch.uint8, device="cuda")
+    ids = torch.randperm(page_count, dtype=torch.int32, device="cuda")
+    table = ids[-1].expand(len(lengths), max(counts)).clone()
+    store = StoreMXFP4("cuda", rot_k=True, c=0.156)
+    offset = 0
+    for row, (length, count) in enumerate(zip(lengths, counts)):
+        active = ids[offset : offset + count]
+        table[row, :count] = active
+        i = torch.arange(length, device="cuda")
+        slots = active[i // 64].long() * 64 + i % 64
+        key = torch.randn(length, hkv, 128, dtype=torch.bfloat16, device="cuda")
+        store(key, torch.randn_like(key), slots, pages)
+        offset += count
+    return (pages, table, lens), store.decode_args(1 / math.sqrt(128))
+
+
+def _check(actual, expected, bit_dtype):
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    assert torch.equal(actual.view(bit_dtype), expected.view(bit_dtype))
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("heads", (3, 7))
+@pytest.mark.parametrize("qkv_view", (False, True))
+def test_h800_mxfp4_fused_query_and_merge(heads, qkv_view):
+    torch.manual_seed(71)
+    hkv = 4
+    cache, scale = _cache(hkv)
+    projection_heads = heads + 2 if qkv_view else heads
+    projection = torch.randn(4, hkv * projection_heads, 128, dtype=torch.bfloat16, device="cuda")
+    query = projection[:, : hkv * heads]
+    assert query.is_contiguous() != qkv_view
+    decoder, merger = decode_fp4.ext(), merge.ext()
+    padded_heads = 4 if heads <= 4 else 8
+
+    def baseline(splits):
+        qh = merge.prep_q_rot(query, hkv, True)
+        partials = decoder.decode_fp4_paged(*cache, qh, *scale, splits, True, 0, padded_heads)
+        output = merger.merge(*partials).reshape(4, hkv, padded_heads, 128)
+        return partials, output[:, :, :heads].reshape(4, hkv * heads, 128)
+
+    def fused():
+        one = decoder.decode_mxfp4_paged_single_q(*cache, query, *scale, heads)
+        partials = decoder.decode_mxfp4_paged_q(*cache, query, *scale, 3, heads)
+        assert one is not None and partials is not None
+        packed = merger.merge_mxfp4(*partials, heads)
+        assert packed is not None
+        return one, partials, packed
+
+    def check(result):
+        one, partials, packed = result
+        ref_partials, ref_packed = baseline(3)
+        _check(one, baseline(1)[1], torch.int16)
+        for value, ref in zip(partials, ref_partials):
+            _check(value, ref, torch.int32)
+        _check(packed, ref_packed, torch.int16)
+
+    check(fused())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = fused()
+    cache[2].copy_(torch.tensor((1, 0, 129, 512), device="cuda", dtype=torch.int32))
+    query.mul_(0.5)
+    graph.replay()
+    check(result)

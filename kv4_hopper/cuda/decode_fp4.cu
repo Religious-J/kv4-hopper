@@ -21,10 +21,12 @@
 //   C = R2 (dim g; tokens 2t+8, 2t+9), D = R3 (dim g+8; same).
 //   V scales per stage (2 KB): [wg 2][kh 2][mt 2][warp 4][t 4][kk 4][j 2][e 2], token 128wg + 16(4kh+kk) + 2t + 8j + e,
 //   group 4mt + warp.
+#include <optional>
 #include <string_view>
 #include <type_traits>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -39,6 +41,24 @@ __device__ __forceinline__ void mma_pv_sync(float (&d)[4], const uint32_t (&a)[4
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Keep the original normalized partial and the float multiply/divide from merge_kernel.
+__device__ __forceinline__ __nv_bfloat16 merge_single(float value, float maximum, float total) {
+  const float m = fmaxf(-INFINITY, maximum);
+  const float w = exp2f(maximum - m) * total;
+  float num = 0.f, den = 0.f;
+  num += w * value;
+  den += w;
+  return __float2bfloat16(num / den);
+}
+
+__device__ __forceinline__ void bulk_g2s_hint(void* dst, const void* src, uint32_t bytes, uint64_t* bar) {
+  uint64_t policy;
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+               "[%0], [%1], %2, [%3], %4;" ::
+               "r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(policy) : "memory");
 }
 
 constexpr float P_SHIFT = 10.f;
@@ -167,18 +187,21 @@ __device__ __forceinline__ uint32_t mx_hi(uint32_t x, uint32_t negB) { return __
 // 4..7 are zero padding and lanes t = 2, 3 take row g + 8 of heads 0..3 (shuffle), with G = 8 every lane owns heads
 // 2t, 2t + 1 over both rows g and g + 8, so the softmax work per lane doubles and the tensor-core work is unchanged.
 template <int NST, bool MX, bool ILP, int DIAG = 0, bool PAGED = false, int G = 4, int ABL = 7,
-          bool H20_MX = false, bool H800_MX = false>
+          bool H20_MX = false, bool H800_MX = false, bool MERGE_SINGLE = false, bool PREP_QUERY = false>
 __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t* __restrict__ kp,   // (B,HKV,S,64)
                                                                 const uint8_t* __restrict__ ksc,  // (B,HKV,S,8)
                                                                 const uint8_t* __restrict__ vp,
                                                                 const uint8_t* __restrict__ vsc,
-                                                                const __half* __restrict__ qh,    // (B,HKV,8,128)
-                                                                float* __restrict__ out_o, float* __restrict__ out_ml,
+                                                                const std::conditional_t<PREP_QUERY, __nv_bfloat16, __half>* __restrict__ qh,
+                                                                std::conditional_t<MERGE_SINGLE, __nv_bfloat16, float>* __restrict__ out_o,
+                                                                float* __restrict__ out_ml,
                                                                 int S, int HKV, float score_mul, float out_mul,
                                                                 uint32_t negbk, uint32_t negbv,
                                                                 const uint8_t* __restrict__ pages,
                                                                 const int* __restrict__ block_table,
-                                                                const int* __restrict__ seq_lens, int max_pages) {
+                                                                const int* __restrict__ seq_lens, int max_pages,
+                                                                int live_heads, int l2_bytes,
+                                                                int64_t q_batch_stride, int64_t q_head_stride) {
   constexpr int SC_BYTES = sc_bytes<MX>();
   constexpr int SCQ = SC_BYTES / 4, PAGE_BYTES = 2 * (CODE_BYTES / 4 + SCQ);  // per page per kv head
   extern __shared__ __align__(128) uint8_t smem[];
@@ -194,7 +217,10 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
   uint64_t* empty = full + NST;
   static_assert(!H20_MX || (PAGED && MX && DIAG == 0 && ABL == 7 && !ILP));
   static_assert(!H800_MX || (PAGED && MX && DIAG == 0 && ABL == 7 && !ILP && !H20_MX));
+  static_assert(!MERGE_SINGLE || (PAGED && MX && DIAG == 0 && ABL == 7 && !ILP && !H20_MX));
+  static_assert(!PREP_QUERY || (PAGED && MX && DIAG == 0 && ABL == 7 && !ILP && !H20_MX));
   constexpr bool QK_HALF_PIPE = H20_MX && G == 4;
+  constexpr bool WARP_PV = H20_MX || (H800_MX && G == 4);
 
   const int split = blockIdx.x, h = blockIdx.y, b = blockIdx.z, splits = gridDim.x;
   const int tok_per = S / splits, tok0 = split * tok_per;
@@ -207,16 +233,39 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
     g0 = split * per;
     niter = max(0, min(nstb, g0 + per) - g0);
     if (niter == 0) {  // nothing for this split: a neutral partial for the merge
-      float* o = out_o + ((bh * splits + split) * G) * D;
-      for (int i = tid; i < G * D; i += NTHREADS) o[i] = 0.f;
-      if (tid < G) {
-        float* ml = out_ml + ((bh * splits + split) * G + tid) * 2;
-        ml[0] = -INFINITY, ml[1] = 0.f;
+      if constexpr (MERGE_SINGLE) {
+        auto* o = out_o + bh * live_heads * D;
+        for (int i = tid; i < live_heads * D; i += NTHREADS) {
+          o[i] = merge_single(0.f, -INFINITY, 0.f);
+        }
+      } else {
+        float* o = out_o + ((bh * splits + split) * G) * D;
+        for (int i = tid; i < G * D; i += NTHREADS) o[i] = 0.f;
+        if (tid < G) {
+          float* ml = out_ml + ((bh * splits + split) * G + tid) * 2;
+          ml[0] = -INFINITY, ml[1] = 0.f;
+        }
       }
       return;
     }
   }
 
+  bool stream_kv = false;
+  if constexpr (H800_MX) {
+    // Graph-captured page tables include the model's length padding. Estimate
+    // the payload from this request's actual length, which is already loaded.
+    const size_t batch_kv_bytes = (static_cast<size_t>(len) + 63) / 64 * gridDim.z * HKV * PAGE_BYTES;
+    stream_kv = batch_kv_bytes >= l2_bytes / 2 && batch_kv_bytes <= static_cast<size_t>(3) * l2_bytes;
+  }
+  auto load_page = [&](void* dst, const void* src, uint64_t* barrier) {
+    if constexpr (H800_MX) {
+      if (stream_kv) {
+        bulk_g2s_hint(dst, src, PAGE_BYTES, barrier);
+        return;
+      }
+    }
+    bulk_g2s(dst, src, PAGE_BYTES, barrier);
+  };
   auto init_pipeline = [&]() {
 #pragma unroll
     for (int s = 0; s < NST; ++s) {
@@ -239,13 +288,29 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
       for (int j = 0; j < 4; ++j) {
         if (j < nvalid) {
           const int id = block_table[(size_t)b * max_pages + pg0 + j];
-          bulk_g2s(s_k + j * PAGE_BYTES, pages + ((size_t)id * HKV + h) * PAGE_BYTES, PAGE_BYTES, &full[0]);
+          load_page(s_k + j * PAGE_BYTES, pages + ((size_t)id * HKV + h) * PAGE_BYTES, &full[0]);
         }
       }
     }
   }
 
-  if constexpr (H800_MX) {
+  if constexpr (PREP_QUERY) {
+    if (warp < NPAD) {
+      float x[4] = {0.f, 0.f, 0.f, 0.f};
+      if (warp < live_heads) {
+        const auto* src = qh + b * q_batch_stride + (h * live_heads + warp) * q_head_stride + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] = __bfloat162float(src[i]);
+        hadamard128_lane(x, lane);
+      }
+      // prep_q_rot rounds to FP16 before decode's Q transpose. Write the
+      // same four rounded values directly into the transposed shared tile.
+      const int d = lane * 4;
+      auto* dst = reinterpret_cast<__half2*>(s_q + (d / 8) * NPAD * 8 + warp * 8 + d % 8);
+      dst[0] = __floats2half2_rn(x[0], x[1]);
+      dst[1] = __floats2half2_rn(x[2], x[3]);
+    }
+  } else if constexpr (H800_MX) {
     // A 16-byte Q fragment is contiguous in both layouts. Transpose the
     // fragment indices instead of scattering each half element separately.
     constexpr int VECTOR_WIDTH = sizeof(uint4) / sizeof(__half);
@@ -255,13 +320,17 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
       const auto* q = reinterpret_cast<const uint4*>(qh) + bh * Q_FRAGMENTS;
       reinterpret_cast<uint4*>(s_q)[(tid % FRAGMENTS_PER_HEAD) * NPAD + tid / FRAGMENTS_PER_HEAD] = q[tid];
     }
-    static_assert(2 * NPAD * HALF / VECTOR_WIDTH <= NTHREADS);
-    if (tid < 2 * NPAD * HALF / VECTOR_WIDTH) reinterpret_cast<uint4*>(s_p)[tid] = uint4{};
   } else {
     for (int i = tid; i < NPAD * D; i += NTHREADS) {
       const int n = i / D, dim = i % D;
       s_q[(dim / 8) * 64 + n * 8 + dim % 8] = qh[bh * NPAD * D + i];
     }
+  }
+  if constexpr (H800_MX) {
+    constexpr int VECTOR_WIDTH = sizeof(uint4) / sizeof(__half);
+    static_assert(2 * NPAD * HALF / VECTOR_WIDTH <= NTHREADS);
+    if (tid < 2 * NPAD * HALF / VECTOR_WIDTH) reinterpret_cast<uint4*>(s_p)[tid] = uint4{};
+  } else {
     for (int i = tid; i < 2 * NPAD * HALF; i += NTHREADS) s_p[i] = __float2half(0.f);
   }
   if constexpr (!H800_MX) {
@@ -301,8 +370,8 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
           }
           mbar_expect_tx(&full[s], nvalid * PAGE_BYTES);
           for (int j = 0; j < nvalid; ++j)
-            bulk_g2s(s_k + (s * 4 + j) * PAGE_BYTES,
-                     pages + (DIAG == 5 ? (size_t)h * S + ids[j] : (size_t)ids[j] * HKV + h) * PAGE_BYTES, PAGE_BYTES,
+            load_page(s_k + (s * 4 + j) * PAGE_BYTES,
+                     pages + (DIAG == 5 ? (size_t)h * S + ids[j] : (size_t)ids[j] * HKV + h) * PAGE_BYTES,
                      &full[s]);
           continue;
         }
@@ -566,7 +635,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
     float* wm = s_wmax + (((NST % 2 == 0) ? (s & 1) : (it & 1)) * 2 + wg) * (4 * G);
     if (g == 0 && (G == 8 || t < 2)) wm[wi * G + hb] = xa, wm[wi * G + hb + 1] = xb;
     uint2* wg_v_scales = nullptr;
-    if constexpr (H20_MX) {
+    if constexpr (WARP_PV) {
       // Expand each packed V scale word once per stage. The warpgroup
       // barrier publishes the two FP16x2 values to its PV consumers.
       constexpr int WORDS_PER_PAGE = SCQ / sizeof(uint32_t);
@@ -638,7 +707,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
         const int vsi = MX ? ((((kh * 2 + mt) * 2 + wi / 2) * 4 + t) * 16) : ((((kh * 2 + mt) * 4 + wi) * 4 + t) * 16);
         const int vsp = MX ? (((mt * 2 + wi / 2) * 4 + t) * 16) : (((mt * 4 + wi) * 4 + t) * 16);
         uint4 vs{};
-        if constexpr (!H20_MX) {
+        if constexpr (!WARP_PV) {
           vs = *reinterpret_cast<const uint4*>(PAGED ? vpg + CODE_BYTES / 2 + SCQ + vsp : vsb + vsi);
         }
         const uint32_t x[4] = {w.x, w.y, w.z, w.w}, sv[4] = {vs.x, vs.y, vs.z, vs.w};
@@ -646,7 +715,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
         for (int kk = 0; kk < 4; ++kk) {
           // tokens (2t, 2t+1) and (2t+8, 2t+9)
           uint2 scales;
-          if constexpr (H20_MX) {
+          if constexpr (WARP_PV) {
             scales = wg_v_scales[kh * (SCQ / sizeof(uint32_t)) + vsp / sizeof(uint32_t) + kk];
           } else if constexpr (MX) {
             scales = make_uint2(mx_lo(sv[kk], negbv), mx_hi(sv[kk], negbv));
@@ -686,7 +755,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
         for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
           for (int i = 0; i < 4; ++i) Os[mt][i] = (kh ? Os[mt][i] : 0.f) + (float)((xr >> (i + mt)) & 7) * 1e-3f;
-      } else if constexpr (H20_MX) {
+      } else if constexpr (WARP_PV) {
         // Each warp already owns the m16k16 V fragment and corresponding O rows.
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
@@ -732,7 +801,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
               mma_ss<1>(Os[mt], desc_tv + ((kk * 2 + mt) * 2048 >> 4), desc_p + 16 * (4 * kh + kk), (kh | kk) != 0);
           }
       }
-      if constexpr (!H20_MX) {
+      if constexpr (!WARP_PV) {
         wg_commit();
         if constexpr (!ILP) wg_wait<0>();
       }
@@ -740,7 +809,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
     if constexpr (ILP) wg_wait<0>();
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
-      if constexpr (!H20_MX) {
+      if constexpr (!WARP_PV) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) fence_operand(Os[mt][i]);
       }
@@ -802,19 +871,31 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
       Lt[j] = w0[j] * L[j] + w1[j] * l1;
       M[j] = mm;
     }
-    float* o = out_o + ((bh * splits + split) * G) * D;
+    auto* o = out_o + (MERGE_SINGLE ? bh * live_heads : (bh * splits + split) * G) * D;
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
       const int dim = 64 * mt + 16 * wi + g;
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        o[(2 * t + j) * D + dim] = (w0[j] * O[mt][j] + w1[j] * mrg[mt * 4 + j]) * out_mul / Lt[j];
-        o[(2 * t + j) * D + dim + 8] = (w0[j] * O[mt][2 + j] + w1[j] * mrg[mt * 4 + 2 + j]) * out_mul / Lt[j];
+        const int head = 2 * t + j;
+        if (!MERGE_SINGLE || head < live_heads) {
+          const float v0 = (w0[j] * O[mt][j] + w1[j] * mrg[mt * 4 + j]) * out_mul / Lt[j];
+          const float v1 = (w0[j] * O[mt][2 + j] + w1[j] * mrg[mt * 4 + 2 + j]) * out_mul / Lt[j];
+          if constexpr (MERGE_SINGLE) {
+            o[head * D + dim] = merge_single(v0, M[j], Lt[j]);
+            o[head * D + dim + 8] = merge_single(v1, M[j], Lt[j]);
+          } else {
+            o[head * D + dim] = v0;
+            o[head * D + dim + 8] = v1;
+          }
+        }
       }
     }
-    if (wi == 0 && g == 0) {
-      float* ml = out_ml + ((bh * splits + split) * G + 2 * t) * 2;
-      ml[0] = M[0], ml[1] = Lt[0], ml[2] = M[1], ml[3] = Lt[1];
+    if constexpr (!MERGE_SINGLE) {
+      if (wi == 0 && g == 0) {
+        float* ml = out_ml + ((bh * splits + split) * G + 2 * t) * 2;
+        ml[0] = M[0], ml[1] = Lt[0], ml[2] = M[1], ml[3] = Lt[1];
+      }
     }
   }
 }
@@ -836,7 +917,7 @@ void launch(const torch::Tensor& kp, const torch::Tensor& ksc, const torch::Tens
       reinterpret_cast<const uint8_t*>(kp.data_ptr()), ksc.data_ptr<uint8_t>(),
       reinterpret_cast<const uint8_t*>(vp.data_ptr()), vsc.data_ptr<uint8_t>(),
       reinterpret_cast<const __half*>(qh.data_ptr()), out_o.data_ptr<float>(), out_ml.data_ptr<float>(), S, HKV,
-      score_mul, out_mul, negbk, negbv, nullptr, nullptr, nullptr, 0);
+      score_mul, out_mul, negbk, negbv, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "decode_fp4 launch failed");
 }
 
@@ -858,29 +939,36 @@ void launch_abl(const torch::Tensor& kp, const torch::Tensor& ksc, const torch::
       reinterpret_cast<const uint8_t*>(kp.data_ptr()), ksc.data_ptr<uint8_t>(),
       reinterpret_cast<const uint8_t*>(vp.data_ptr()), vsc.data_ptr<uint8_t>(),
       reinterpret_cast<const __half*>(qh.data_ptr()), out_o.data_ptr<float>(), out_ml.data_ptr<float>(), S, HKV,
-      score_mul, out_mul, 0u, 0u, nullptr, nullptr, nullptr, 0);
+      score_mul, out_mul, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "decode_fp4_abl launch failed");
 }
 
-template <bool MX, int DIAG = 0, int G = 4, bool H20_MX = false, bool H800_MX = false>
+template <bool MX, int DIAG = 0, int G = 4, bool H20_MX = false, bool H800_MX = false,
+          bool MERGE_SINGLE = false, bool PREP_QUERY = false>
 void launch_paged(const torch::Tensor& pages, const torch::Tensor& block_table, const torch::Tensor& seq_lens,
                   const torch::Tensor& qh, torch::Tensor& out_o, torch::Tensor& out_ml, int splits, float score_mul,
-                  float out_mul, uint32_t negbk, uint32_t negbv) {
+                  float out_mul, uint32_t negbk, uint32_t negbv, int live_heads = G) {
   constexpr int NST = 2;
   const int B = seq_lens.size(0), max_pages = block_table.size(1);
   const int HKV = DIAG == 5 ? pages.size(0) : pages.size(1), npool = DIAG == 5 ? pages.size(1) : 0;
-  constexpr size_t smem = smem_bytes<NST, MX, G>() + (H20_MX ? NST * STAGE * sizeof(uint2) : 0);
-  auto kern = decode_nvfp4_kernel<NST, MX, false, DIAG, true, G, 7, H20_MX, H800_MX>;
+  constexpr size_t smem = smem_bytes<NST, MX, G>() + (H20_MX || (H800_MX && G == 4) ? NST * STAGE * sizeof(uint2) : 0);
+  auto kern = decode_nvfp4_kernel<NST, MX, false, DIAG, true, G, 7, H20_MX, H800_MX, MERGE_SINGLE, PREP_QUERY>;
   static bool configured = false;
   if (!configured) {
     TORCH_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess);
     configured = true;
   }
+  int l2_bytes = 0;
+  if constexpr (H800_MX) l2_bytes = at::cuda::getDeviceProperties(pages.get_device())->l2CacheSize;
   dim3 grid(splits, HKV, B);
+  using Output = std::conditional_t<MERGE_SINGLE, __nv_bfloat16, float>;
+  using Query = std::conditional_t<PREP_QUERY, __nv_bfloat16, __half>;
   kern<<<grid, NTHREADS, smem, at::cuda::getCurrentCUDAStream()>>>(
-      nullptr, nullptr, nullptr, nullptr, reinterpret_cast<const __half*>(qh.data_ptr()), out_o.data_ptr<float>(),
-      out_ml.data_ptr<float>(), npool, HKV, score_mul, out_mul, negbk, negbv, pages.data_ptr<uint8_t>(),
-      block_table.data_ptr<int>(), seq_lens.data_ptr<int>(), max_pages);
+      nullptr, nullptr, nullptr, nullptr, reinterpret_cast<const Query*>(qh.data_ptr()),
+      reinterpret_cast<Output*>(out_o.data_ptr()), MERGE_SINGLE ? nullptr : out_ml.data_ptr<float>(),
+      npool, HKV, score_mul, out_mul, negbk, negbv, pages.data_ptr<uint8_t>(),
+      block_table.data_ptr<int>(), seq_lens.data_ptr<int>(), max_pages, live_heads, l2_bytes,
+      PREP_QUERY ? qh.stride(0) : 0, PREP_QUERY ? qh.stride(1) : 0);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "decode_fp4_paged launch failed");
 }
 
@@ -974,6 +1062,88 @@ std::vector<torch::Tensor> decode_fp4_paged(torch::Tensor pages, torch::Tensor b
   return {out_o, out_ml};
 }
 
+namespace {
+constexpr int H800_GQA8_MAX_PAGES_PER_SPLIT = 64;
+
+template <bool PREP_QUERY>
+bool check_h800_mxfp4_inputs(const torch::Tensor& pages, const torch::Tensor& block_table,
+                            const torch::Tensor& seq_lens, const torch::Tensor& q, int64_t live_heads) {
+  TORCH_CHECK(pages.is_cuda() && pages.is_contiguous() && pages.dim() == 3 && pages.scalar_type() == torch::kUInt8);
+  if (std::string_view(at::cuda::getDeviceProperties(pages.get_device())->name) != "NVIDIA H800") return false;
+  TORCH_CHECK(pages.size(2) == 2 * (CODE_BYTES / 4 + sc_bytes<true>() / 4), "MXFP4 page bytes");
+  TORCH_CHECK(seq_lens.device() == pages.device() && seq_lens.is_contiguous() &&
+              seq_lens.dim() == 1 && seq_lens.scalar_type() == torch::kInt);
+  TORCH_CHECK(block_table.device() == pages.device() && block_table.is_contiguous() &&
+              block_table.dim() == 2 && block_table.size(0) >= seq_lens.size(0) &&
+              block_table.scalar_type() == torch::kInt);
+  TORCH_CHECK(live_heads >= 1 && live_heads <= 8, "1..8 query heads per kv head");
+  TORCH_CHECK(q.device() == pages.device());
+  if constexpr (PREP_QUERY) {
+    TORCH_CHECK(q.scalar_type() == torch::kBFloat16 && q.dim() == 3 && q.size(0) >= seq_lens.size(0) &&
+                q.size(1) == pages.size(1) * live_heads && q.size(2) == D && q.stride(2) == 1);
+  } else {
+    TORCH_CHECK(q.is_contiguous() && q.scalar_type() == torch::kHalf && q.dim() == 4 && q.size(0) >= seq_lens.size(0) &&
+                q.size(1) == pages.size(1) && q.size(2) == NPAD && q.size(3) == D);
+  }
+  return true;
+}
+}  // namespace
+
+// Specialized sink-free path. Returns nullopt so older architectures retain their normal dispatch.
+template <bool PREP_QUERY>
+std::optional<torch::Tensor> decode_mxfp4_paged_single(torch::Tensor pages, torch::Tensor block_table,
+                                                      torch::Tensor seq_lens, torch::Tensor qh,
+                                                      double score_mul, double out_mul, int64_t negbk,
+                                                      int64_t negbv, int64_t live_heads) {
+  if (!check_h800_mxfp4_inputs<PREP_QUERY>(pages, block_table, seq_lens, qh, live_heads)) return std::nullopt;
+
+  auto out = torch::empty({seq_lens.size(0), pages.size(1) * live_heads, D}, qh.options().dtype(torch::kBFloat16));
+  if (out.numel() == 0) return out;
+
+  const float sm = static_cast<float>(score_mul), om = static_cast<float>(out_mul);
+  const uint32_t bk = static_cast<uint32_t>(negbk), bv = static_cast<uint32_t>(negbv);
+  const bool aligned = PREP_QUERY || reinterpret_cast<uintptr_t>(qh.data_ptr()) % alignof(uint4) == 0;
+  torch::Tensor unused;
+  if (live_heads <= 4 && aligned) {
+    launch_paged<true, 0, 4, false, true, true, PREP_QUERY>(pages, block_table, seq_lens, qh, out, unused, 1, sm, om, bk, bv, live_heads);
+  } else if (live_heads <= 4) {
+    launch_paged<true, 0, 4, false, false, true, PREP_QUERY>(pages, block_table, seq_lens, qh, out, unused, 1, sm, om, bk, bv, live_heads);
+  } else if (aligned && block_table.size(1) <= H800_GQA8_MAX_PAGES_PER_SPLIT) {
+    launch_paged<true, 0, 8, false, true, true, PREP_QUERY>(pages, block_table, seq_lens, qh, out, unused, 1, sm, om, bk, bv, live_heads);
+  } else {
+    launch_paged<true, 0, 8, false, false, true, PREP_QUERY>(pages, block_table, seq_lens, qh, out, unused, 1, sm, om, bk, bv, live_heads);
+  }
+  return out;
+}
+
+// Optional query fusion for split-KV. The existing merge consumes the same partials.
+std::optional<std::vector<torch::Tensor>> decode_mxfp4_paged_q(torch::Tensor pages, torch::Tensor block_table,
+                                                               torch::Tensor seq_lens, torch::Tensor q,
+                                                               double score_mul, double out_mul, int64_t negbk,
+                                                               int64_t negbv, int64_t splits, int64_t live_heads) {
+  if (splits <= 1 || !check_h800_mxfp4_inputs<true>(pages, block_table, seq_lens, q, live_heads)) {
+    return std::nullopt;
+  }
+
+  const int B = seq_lens.size(0), HKV = pages.size(1), G = live_heads <= 4 ? 4 : 8;
+  auto out_o = torch::empty({B, HKV, splits, G, D}, q.options().dtype(torch::kFloat));
+  auto out_ml = torch::empty({B, HKV, splits, G, 2}, q.options().dtype(torch::kFloat));
+  if (out_o.numel() == 0) return std::vector<torch::Tensor>{out_o, out_ml};
+  const float sm = static_cast<float>(score_mul), om = static_cast<float>(out_mul);
+  const uint32_t bk = static_cast<uint32_t>(negbk), bv = static_cast<uint32_t>(negbv);
+  if (G == 4) {
+    launch_paged<true, 0, 4, false, true, false, true>(
+        pages, block_table, seq_lens, q, out_o, out_ml, splits, sm, om, bk, bv, live_heads);
+  } else if (block_table.size(1) <= H800_GQA8_MAX_PAGES_PER_SPLIT * splits) {
+    launch_paged<true, 0, 8, false, true, false, true>(
+        pages, block_table, seq_lens, q, out_o, out_ml, splits, sm, om, bk, bv, live_heads);
+  } else {
+    launch_paged<true, 0, 8, false, false, false, true>(
+        pages, block_table, seq_lens, q, out_o, out_ml, splits, sm, om, bk, bv, live_heads);
+  }
+  return std::vector<torch::Tensor>{out_o, out_ml};
+}
+
 // P2 cumulative ablation (docs/plan_EN.md "P2"): the dense NVFP4 G = 4 kernel with the ABL switches (see tile_off).
 // The cache layout must match abl (decode_fp4.py: prepare_abl). Returns as decode_fp4().
 std::vector<torch::Tensor> decode_fp4_abl(torch::Tensor kp, torch::Tensor ksc, torch::Tensor vp, torch::Tensor vsc,
@@ -1016,6 +1186,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("decode_fp4_paged", &decode_fp4_paged, "paged, variable-length NVFP4 / MXFP4 decode", py::arg("pages"),
         py::arg("block_table"), py::arg("seq_lens"), py::arg("qh"), py::arg("score_mul"), py::arg("out_mul"),
         py::arg("negbk"), py::arg("negbv"), py::arg("splits"), py::arg("mx"), py::arg("diag") = 0, py::arg("gqa") = 4);
+  m.def("decode_mxfp4_paged_single", &decode_mxfp4_paged_single<false>, "sink-free H800 MXFP4 decode and merge for one split",
+        py::arg("pages"), py::arg("block_table"), py::arg("seq_lens"), py::arg("qh"), py::arg("score_mul"),
+        py::arg("out_mul"), py::arg("negbk"), py::arg("negbv"), py::arg("live_heads"));
+  m.def("decode_mxfp4_paged_single_q", &decode_mxfp4_paged_single<true>,
+        "sink-free H800 MXFP4 decode with in-kernel BF16 query rotation and one-split merge", py::arg("pages"),
+        py::arg("block_table"), py::arg("seq_lens"), py::arg("q"), py::arg("score_mul"), py::arg("out_mul"),
+        py::arg("negbk"), py::arg("negbv"), py::arg("live_heads"));
+  m.def("decode_mxfp4_paged_q", &decode_mxfp4_paged_q,
+        "sink-free H800 MXFP4 split-KV decode with in-kernel BF16 query rotation", py::arg("pages"),
+        py::arg("block_table"), py::arg("seq_lens"), py::arg("q"), py::arg("score_mul"), py::arg("out_mul"),
+        py::arg("negbk"), py::arg("negbv"), py::arg("splits"), py::arg("live_heads"));
   m.def("decode_fp4_abl", &decode_fp4_abl, "P2 cumulative ablation variants of the dense NVFP4 kernel", py::arg("kp"),
         py::arg("ksc"), py::arg("vp"), py::arg("vsc"), py::arg("qh"), py::arg("score_mul"), py::arg("out_mul"),
         py::arg("splits"), py::arg("abl"));

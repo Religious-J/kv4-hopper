@@ -6,6 +6,26 @@
 
 namespace kv4cu {
 
+// One lane owns four contiguous dims. Keep the FP32 butterfly order identical
+// for the query preprocessor and the fused decode startup.
+__device__ __forceinline__ void hadamard128_lane(float x[4], int lane) {
+  float a = x[0], b = x[1], c = x[2], e = x[3];  // stride 1 then 2 (dims 4*lane + j)
+  x[0] = a + b; x[1] = a - b; x[2] = c + e; x[3] = c - e;
+  a = x[0]; b = x[1]; c = x[2]; e = x[3];
+  x[0] = a + c; x[1] = b + e; x[2] = a - c; x[3] = b - e;
+#pragma unroll
+  for (int s = 1; s < 32; s <<= 1) {  // dim stride 4 * s
+    const bool upper = lane & s;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float p = __shfl_xor_sync(0xffffffffu, x[j], s);
+      x[j] = upper ? p - x[j] : x[j] + p;
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) x[j] *= 0.08838834764831845f;  // 1 / sqrt(128)
+}
+
 constexpr uint32_t MAGIC = 0x64006400u;  // fp16 1024 in both halves
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {

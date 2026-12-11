@@ -91,8 +91,15 @@ and `--kv-cache-dtype ultraquant_4bit --block-size 64`.
 
 On NVIDIA H800, the producer starts loading the first KV tile while the consumer warps
 initialize Q and P with 16-byte vector accesses. The kernel uses the existing MXFP4 page
-layout, FP16 math, split boundaries, and merge. The vLLM options above enable this path
-on H800. For the eight-head kernel, the page table must bound each split to 4096 tokens.
+layout, FP16 math, and split boundaries. The eight-head kernel uses this prefetch
+schedule when the page table bounds each split to 4096 tokens.
+
+The sink-free vLLM path also rotates BF16 queries in the decode kernel. A single split
+writes the final BF16 result directly. QKV projection views with contiguous head
+dimensions can use the fused query path without a copy. The split merge can write only
+the live query heads. The four-head kernel reuses expanded V scales and uses
+warp-level FP16 MMA for PV. Near the L2 capacity crossover, the producer prioritizes
+evicting streamed KV pages based on the sequence lengths seen by the kernel.
 
 ## Layout
 

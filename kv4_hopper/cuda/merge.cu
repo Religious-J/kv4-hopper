@@ -2,11 +2,15 @@
 // by its own sum, out_ml (B, HKV, splits, 4, 2) = (base-2 max, sum) -> final output (B, HKV * 4, 128) bf16.
 // One 128-thread block per (batch, kv head, query head); thread = dim.
 #include <algorithm>
+#include <optional>
+#include <string_view>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+
+#include "common.cuh"
 
 namespace {
 constexpr int D = 128;  // query heads per kv head (G) come from o.size(3): 4 or 8
@@ -24,6 +28,42 @@ __global__ void __launch_bounds__(D) merge_kernel(const float* __restrict__ o, c
     den += w;
   }
   out[((size_t)bh * GQA + head) * D + d] = __float2bfloat16(num / den);
+}
+
+// One warp merges a head. Each lane owns four adjacent output dimensions
+// and publishes one split's weight to the other lanes.
+template <int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) merge_mxfp4_warp(
+    const float* __restrict__ o, const float* __restrict__ ml, __nv_bfloat16* __restrict__ out,
+    int splits, int padded_heads, int live_heads, int64_t total_heads) {
+  constexpr unsigned MASK = 0xffffffffu;
+  const int lane = threadIdx.x & 31;
+  const int64_t head = static_cast<int64_t>(blockIdx.x) * WARPS + threadIdx.x / 32;
+  if (head >= total_heads) return;
+  const int64_t padded_index = head / live_heads * splits * padded_heads + head % live_heads;
+  const float* stats = ml + padded_index * 2;
+  const float m = lane < splits ? stats[lane * 2 * padded_heads] : -INFINITY;
+  float maximum = m;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    maximum = fmaxf(maximum, __shfl_xor_sync(MASK, maximum, offset));
+  }
+  const float w = lane < splits ? exp2f(m - maximum) * stats[lane * 2 * padded_heads + 1] : 0.f;
+  const float4* split_values = reinterpret_cast<const float4*>(o + padded_index * D) + lane;
+  float4 num{};
+  float den = 0.f;
+  for (int i = 0; i < splits; ++i) {
+    const float weight = __shfl_sync(MASK, w, i);
+    const float4 value = split_values[i * (padded_heads * D / 4)];
+    num.x += weight * value.x;
+    num.y += weight * value.y;
+    num.z += weight * value.z;
+    num.w += weight * value.w;
+    den += weight;
+  }
+  auto* dest = reinterpret_cast<__nv_bfloat162*>(out + head * D) + lane * 2;
+  dest[0] = __floats2bfloat162_rn(num.x / den, num.y / den);
+  dest[1] = __floats2bfloat162_rn(num.z / den, num.w / den);
 }
 
 // Attention sink in BF16 (11-11): the first `ns` tokens of each sequence are not in the 4-bit cache; they are kept in
@@ -339,23 +379,7 @@ __global__ void __launch_bounds__(256) prep_q_rot_kernel(const QT* __restrict__ 
     const QT* src = q + ((size_t)bh * G + r) * D + lane * 4;
 #pragma unroll
     for (int j = 0; j < 4; ++j) x[j] = load_f(src + j);
-    if (rot) {
-      float a = x[0], b = x[1], c = x[2], e = x[3];  // stride 1 then 2 (dims 4*lane + j)
-      x[0] = a + b; x[1] = a - b; x[2] = c + e; x[3] = c - e;
-      a = x[0]; b = x[1]; c = x[2]; e = x[3];
-      x[0] = a + c; x[1] = b + e; x[2] = a - c; x[3] = b - e;
-#pragma unroll
-      for (int s = 1; s < 32; s <<= 1) {  // dim stride 4 * s
-        const bool upper = lane & s;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const float p = __shfl_xor_sync(0xffffffffu, x[j], s);
-          x[j] = upper ? p - x[j] : x[j] + p;
-        }
-      }
-#pragma unroll
-      for (int j = 0; j < 4; ++j) x[j] *= 0.08838834764831845f;  // 1 / sqrt(128)
-    }
+    if (rot) kv4cu::hadamard128_lane(x, lane);
   }
   __half* dst = out + ((size_t)bh * 8 + r) * D + lane * 4;
   *reinterpret_cast<__half2*>(dst) = __floats2half2_rn(x[0], x[1]);
@@ -367,24 +391,6 @@ __global__ void __launch_bounds__(256) prep_q_rot_kernel(const QT* __restrict__ 
 // lane = dims 4*lane .. 4*lane+3 (prep_q8's threadIdx.x * 4). The rotated row is rounded to fp16 as prep_q_rot writes
 // it, then: qs = amax over the 8 rows / 448 (1 if all zero), q8 = E4M3(x / qs), qd = fp16(E4M3(q8) * qs), the q the
 // K8 kernel effectively uses (the sink merge needs exactly it). Bit-identical to the two launches by construction.
-__device__ __forceinline__ void hadamard128_lane(float x[4], int lane) {
-  float a = x[0], b = x[1], c = x[2], e = x[3];  // stride 1 then 2 (dims 4*lane + j)
-  x[0] = a + b; x[1] = a - b; x[2] = c + e; x[3] = c - e;
-  a = x[0]; b = x[1]; c = x[2]; e = x[3];
-  x[0] = a + c; x[1] = b + e; x[2] = a - c; x[3] = b - e;
-#pragma unroll
-  for (int s = 1; s < 32; s <<= 1) {  // dim stride 4 * s
-    const bool upper = lane & s;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const float p = __shfl_xor_sync(0xffffffffu, x[j], s);
-      x[j] = upper ? p - x[j] : x[j] + p;
-    }
-  }
-#pragma unroll
-  for (int j = 0; j < 4; ++j) x[j] *= 0.08838834764831845f;  // 1 / sqrt(128)
-}
-
 template <typename QT>
 __global__ void __launch_bounds__(256) prep_q_rot8_kernel(const QT* __restrict__ q, uint8_t* __restrict__ q8,
                                                           float* __restrict__ qs, __half* __restrict__ qd, int G,
@@ -396,7 +402,7 @@ __global__ void __launch_bounds__(256) prep_q_rot8_kernel(const QT* __restrict__
     const QT* src = q + ((size_t)bh * G + r) * D + lane * 4;
 #pragma unroll
     for (int j = 0; j < 4; ++j) x[j] = load_f(src + j);
-    if (rot) hadamard128_lane(x, lane);
+    if (rot) kv4cu::hadamard128_lane(x, lane);
   }
   float m = 0.f;
 #pragma unroll
@@ -508,6 +514,31 @@ torch::Tensor merge(torch::Tensor o, torch::Tensor ml) {
 }
 
 
+std::optional<torch::Tensor> merge_mxfp4(torch::Tensor o, torch::Tensor ml, int64_t heads) {
+  TORCH_CHECK(o.is_cuda() && o.is_contiguous() && o.dim() == 5 && o.size(4) == D &&
+              (o.size(3) == 4 || o.size(3) == 8) && o.scalar_type() == torch::kFloat32);
+  if (std::string_view(at::cuda::getDeviceProperties(o.get_device())->name) != "NVIDIA H800" ||
+      o.size(2) > 32 || reinterpret_cast<uintptr_t>(o.data_ptr()) % alignof(float4) != 0) return std::nullopt;
+  TORCH_CHECK(ml.device() == o.device() && ml.is_contiguous() && ml.dim() == 5 &&
+              ml.size(0) == o.size(0) && ml.size(1) == o.size(1) && ml.size(2) == o.size(2) &&
+              ml.size(3) == o.size(3) && ml.size(4) == 2 && ml.scalar_type() == torch::kFloat32);
+  TORCH_CHECK(heads >= 1 && heads <= o.size(3) && o.size(2) > 0);
+  auto out = torch::empty({o.size(0), o.size(1) * heads, D}, o.options().dtype(torch::kBFloat16));
+  const int64_t n = out.numel() / D;
+  if (n == 0) return out;
+  auto* ptr = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  auto st = at::cuda::getCurrentCUDAStream();
+  auto launch = [&](auto width) {
+    constexpr int W = decltype(width)::value;
+    merge_mxfp4_warp<W><<<(n + W - 1) / W, W * 32, 0, st>>>(
+        o.data_ptr<float>(), ml.data_ptr<float>(), ptr, o.size(2), o.size(3), heads, n);
+  };
+  if (n < 512) launch(std::integral_constant<int, 1>{});
+  else launch(std::integral_constant<int, 4>{});
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "merge_mxfp4 launch failed");
+  return out;
+}
+
 // o, ml (B, HKV, splits, GK, .) from decode_fp4_paged; q (B, HKV * G, 128) bf16 original basis; qh (B, HKV, 8, 128) fp16
 // (prep_q_rot); block_table (B, >= 1) int32; smap (num_blocks) int32; owner (P) int32; sk, sv, k4, v4 (P, HKV, 4, 128)
 // bf16. score_mul = softmax scale * log2(e); k4_mul / v4_mul: the 4-bit tensor scales (NVFP4) or 1 (MXFP4 raw values
@@ -587,6 +618,7 @@ torch::Tensor merge_sink_pool_v2(torch::Tensor o, torch::Tensor ml, torch::Tenso
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("merge", &merge, "split-KV merge -> (B, HQ, 128) bf16");
+  m.def("merge_mxfp4", &merge_mxfp4, "split-KV merge directly into live MXFP4 heads");
   m.def("merge_sink", &merge_sink, "split-KV merge plus BF16 sink tokens -> (B, HQ, 128) bf16");
   m.def("merge_sink_pool", &merge_sink_pool, "split-KV merge with per-sequence BF16 sinks from pools (vLLM plugin)");
   m.def("merge_sink_pool_f32", &merge_sink_pool_f32, "merge_sink_pool with an fp32 output (tests)");

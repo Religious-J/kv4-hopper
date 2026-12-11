@@ -310,11 +310,36 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
                 o, ml = k8.decode_paged_q8(self._kv4_pages(kv_cache), attn_metadata.block_table,
                                            attn_metadata.seq_lens, q8, qs, *self._kv4_args, splits, gk)
         else:
-            qh = (torch.empty((b, hk, 8, query.shape[-1]), dtype=torch.float16, device=query.device)
-                  if "prep" in _ABL_SKIP else mg.prep_q_rot(query, hk, True))
-            o, ml = df.ext().decode_fp4_paged(self._kv4_pages(kv_cache), attn_metadata.block_table,
-                                              attn_metadata.seq_lens, qh, *self._kv4_args, splits, not self._kv4_nv,
-                                              0, gk)
+            decoder = df.ext()
+            pages = self._kv4_pages(kv_cache)
+            fuse_mx = not self._kv4_nv and not self._kv4_sinks and not _ABL_SKIP
+            partials = None
+            # vLLM can pass Q as a view into the joint QKV projection.
+            if fuse_mx and query.dtype == torch.bfloat16 and query.stride(-1) == 1:
+                if splits == 1:
+                    decode_single_q = getattr(decoder, "decode_mxfp4_paged_single_q", None)
+                    if decode_single_q is not None:
+                        out = decode_single_q(pages, attn_metadata.block_table, attn_metadata.seq_lens,
+                                              query, *self._kv4_args, g)
+                        if out is not None:
+                            return out
+                else:
+                    decode_q = getattr(decoder, "decode_mxfp4_paged_q", None)
+                    if decode_q is not None:
+                        partials = decode_q(pages, attn_metadata.block_table, attn_metadata.seq_lens,
+                                            query, *self._kv4_args, splits, g)
+            if partials is None:
+                qh = (torch.empty((b, hk, 8, query.shape[-1]), dtype=torch.float16, device=query.device)
+                      if "prep" in _ABL_SKIP else mg.prep_q_rot(query, hk, True))
+                if fuse_mx and splits == 1:
+                    decode_single = getattr(decoder, "decode_mxfp4_paged_single", None)
+                    if decode_single is not None:
+                        out = decode_single(pages, attn_metadata.block_table, attn_metadata.seq_lens, qh, *self._kv4_args, g)
+                        if out is not None:
+                            return out.to(query.dtype)
+                partials = decoder.decode_fp4_paged(pages, attn_metadata.block_table, attn_metadata.seq_lens,
+                                                    qh, *self._kv4_args, splits, not self._kv4_nv, 0, gk)
+            o, ml = partials
         if self._kv4_sinks:  # swap the 4-bit copies of the first NSK tokens for the BF16 sinks (real heads only)
             if "merge" in _ABL_SKIP:  # timing-only ablation (see _ABL_SKIP)
                 return torch.empty_like(query)
@@ -328,7 +353,14 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
             else:
                 out = mg.ext().merge_sink_pool(*margs)
             return out.to(query.dtype)
-        out = mg.ext().merge(o, ml)
+        merger = mg.ext()
+        if gk != g and not self._kv4_nv and not _ABL_SKIP:
+            merge_mxfp4 = getattr(merger, "merge_mxfp4", None)
+            if merge_mxfp4 is not None:
+                out = merge_mxfp4(o, ml, g)
+                if out is not None:
+                    return out.to(query.dtype)
+        out = merger.merge(o, ml)
         if gk != g:  # drop the padded heads (e.g. Qwen2.5-7B: 7 of 8)
             out = out.view(b, hk, gk, -1)[:, :, :g].reshape(b, hk * g, -1)
         return out.to(query.dtype)
