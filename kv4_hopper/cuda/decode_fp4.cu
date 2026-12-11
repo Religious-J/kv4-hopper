@@ -187,7 +187,8 @@ __device__ __forceinline__ uint32_t mx_hi(uint32_t x, uint32_t negB) { return __
 // 4..7 are zero padding and lanes t = 2, 3 take row g + 8 of heads 0..3 (shuffle), with G = 8 every lane owns heads
 // 2t, 2t + 1 over both rows g and g + 8, so the softmax work per lane doubles and the tensor-core work is unchanged.
 template <int NST, bool MX, bool ILP, int DIAG = 0, bool PAGED = false, int G = 4, int ABL = 7,
-          bool H20_MX = false, bool H800_MX = false, bool MERGE_SINGLE = false, bool PREP_QUERY = false>
+          bool H20_MX = false, bool H800_MX = false, bool MERGE_SINGLE = false, bool PREP_QUERY = false,
+          bool RELEASE_MERGE = false>
 __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t* __restrict__ kp,   // (B,HKV,S,64)
                                                                 const uint8_t* __restrict__ ksc,  // (B,HKV,S,8)
                                                                 const uint8_t* __restrict__ vp,
@@ -250,6 +251,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
     }
   }
 
+  static_assert(!RELEASE_MERGE || (H800_MX && PREP_QUERY && !MERGE_SINGLE));
   bool stream_kv = false;
   if constexpr (H800_MX) {
     // Graph-captured page tables include the model's length padding. Estimate
@@ -383,6 +385,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
         bulk_g2s(s_vs + s * SC_BYTES, vsc + r * (SC_BYTES / STAGE), SC_BYTES, &full[s]);
       }
     }
+    if constexpr (RELEASE_MERGE) cudaTriggerProgrammaticLaunchCompletion();
     return;
   }
 
@@ -837,6 +840,10 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
     }
   }
 
+  // The dependent merge may launch now, but it waits for these partials
+  // before reading them.
+  if constexpr (RELEASE_MERGE) cudaTriggerProgrammaticLaunchCompletion();
+
   // ---- l per head over the warpgroup; merge the two warpgroups; write
 #pragma unroll
   for (int off = RED0; off < 32; off <<= 1) {
@@ -944,7 +951,7 @@ void launch_abl(const torch::Tensor& kp, const torch::Tensor& ksc, const torch::
 }
 
 template <bool MX, int DIAG = 0, int G = 4, bool H20_MX = false, bool H800_MX = false,
-          bool MERGE_SINGLE = false, bool PREP_QUERY = false>
+          bool MERGE_SINGLE = false, bool PREP_QUERY = false, bool RELEASE_MERGE = false>
 void launch_paged(const torch::Tensor& pages, const torch::Tensor& block_table, const torch::Tensor& seq_lens,
                   const torch::Tensor& qh, torch::Tensor& out_o, torch::Tensor& out_ml, int splits, float score_mul,
                   float out_mul, uint32_t negbk, uint32_t negbv, int live_heads = G) {
@@ -952,7 +959,7 @@ void launch_paged(const torch::Tensor& pages, const torch::Tensor& block_table, 
   const int B = seq_lens.size(0), max_pages = block_table.size(1);
   const int HKV = DIAG == 5 ? pages.size(0) : pages.size(1), npool = DIAG == 5 ? pages.size(1) : 0;
   constexpr size_t smem = smem_bytes<NST, MX, G>() + (H20_MX || H800_MX ? NST * STAGE * sizeof(uint2) : 0);
-  auto kern = decode_nvfp4_kernel<NST, MX, false, DIAG, true, G, 7, H20_MX, H800_MX, MERGE_SINGLE, PREP_QUERY>;
+  auto kern = decode_nvfp4_kernel<NST, MX, false, DIAG, true, G, 7, H20_MX, H800_MX, MERGE_SINGLE, PREP_QUERY, RELEASE_MERGE>;
   static bool configured = false;
   if (!configured) {
     TORCH_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess);
@@ -1131,13 +1138,18 @@ std::optional<std::vector<torch::Tensor>> decode_mxfp4_paged_q(torch::Tensor pag
   if (out_o.numel() == 0) return std::vector<torch::Tensor>{out_o, out_ml};
   const float sm = static_cast<float>(score_mul), om = static_cast<float>(out_mul);
   const uint32_t bk = static_cast<uint32_t>(negbk), bv = static_cast<uint32_t>(negbv);
-  if (G == 4) {
-    launch_paged<true, 0, 4, false, true, false, true>(
-        pages, block_table, seq_lens, q, out_o, out_ml, splits, sm, om, bk, bv, live_heads);
-  } else {
-    launch_paged<true, 0, 8, false, true, false, true>(
-        pages, block_table, seq_lens, q, out_o, out_ml, splits, sm, om, bk, bv, live_heads);
-  }
+  const bool release_merge = B == 1 && splits == 16 && HKV * live_heads <= 64;
+  auto launch = [&]<int Heads>() {
+    if (release_merge) {
+      launch_paged<true, 0, Heads, false, true, false, true, true>(
+          pages, block_table, seq_lens, q, out_o, out_ml, splits, sm, om, bk, bv, live_heads);
+    } else {
+      launch_paged<true, 0, Heads, false, true, false, true>(
+          pages, block_table, seq_lens, q, out_o, out_ml, splits, sm, om, bk, bv, live_heads);
+    }
+  };
+  if (G == 4) launch.template operator()<4>();
+  else launch.template operator()<8>();
   return std::vector<torch::Tensor>{out_o, out_ml};
 }
 

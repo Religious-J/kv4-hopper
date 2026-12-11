@@ -68,6 +68,7 @@ __global__ void __launch_bounds__(WARPS * 32) merge_mxfp4_warp(
 
 // Keep all 16 split contributions in their original order. Four CTAs
 // per head expose more parallel work when the decode has few query heads.
+template <bool WAIT_FOR_DECODE = false>
 __global__ void __launch_bounds__(32) merge_mxfp4_small_split16(
     const float* __restrict__ o, const float* __restrict__ ml, __nv_bfloat16* __restrict__ out,
     int padded_heads, int live_heads) {
@@ -77,6 +78,7 @@ __global__ void __launch_bounds__(32) merge_mxfp4_small_split16(
   const int head = blockIdx.y / 4, dim = blockIdx.y % 4 * 32 + lane;
   const size_t row = (static_cast<size_t>(bh) * SPLITS * padded_heads + head);
   const float* stats = ml + row * 2;
+  if constexpr (WAIT_FOR_DECODE) cudaGridDependencySynchronize();
   const float m = lane < SPLITS ? stats[2 * lane * padded_heads] : -INFINITY;
   float maximum = m;
 #pragma unroll
@@ -558,9 +560,24 @@ std::optional<torch::Tensor> merge_mxfp4(torch::Tensor o, torch::Tensor ml, int6
   auto st = at::cuda::getCurrentCUDAStream();
   if (o.size(2) == 16 && n <= 64) {
     const dim3 grid(o.size(0) * o.size(1), heads * 4);
-    merge_mxfp4_small_split16<<<grid, 32, 0, st>>>(
-        o.data_ptr<float>(), ml.data_ptr<float>(), ptr, o.size(3), heads);
-    TORCH_CHECK(cudaGetLastError() == cudaSuccess, "small split-16 merge launch failed");
+    if (o.size(0) == 1) {
+      cudaLaunchAttribute attr{};
+      attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attr.val.programmaticStreamSerializationAllowed = 1;
+      cudaLaunchConfig_t config{};
+      config.gridDim = grid;
+      config.blockDim = dim3(32);
+      config.stream = st;
+      config.attrs = &attr;
+      config.numAttrs = 1;
+      const auto result = cudaLaunchKernelEx(&config, merge_mxfp4_small_split16<true>,
+          o.data_ptr<float>(), ml.data_ptr<float>(), ptr, static_cast<int>(o.size(3)), static_cast<int>(heads));
+      TORCH_CHECK(result == cudaSuccess, "small split-16 programmatic merge failed: ", cudaGetErrorString(result));
+    } else {
+      merge_mxfp4_small_split16<false><<<grid, 32, 0, st>>>(
+          o.data_ptr<float>(), ml.data_ptr<float>(), ptr, o.size(3), heads);
+      TORCH_CHECK(cudaGetLastError() == cudaSuccess, "small split-16 merge launch failed");
+    }
     return out;
   }
   auto launch = [&](auto width) {

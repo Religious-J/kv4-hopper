@@ -124,6 +124,36 @@ def test_h800_mxfp4_split16_merge_with_few_heads(heads):
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("heads", (4, 7))
+def test_h800_mxfp4_single_request_split_overlap(heads):
+    torch.manual_seed(29)
+    hkv = 4
+    cache, scale = _cache(hkv, (9025,), 256)
+    query = torch.randn(1, hkv * heads, 128, dtype=torch.bfloat16, device="cuda")
+    decoder, merger = decode_fp4.ext(), merge.ext()
+    padded_heads = 4 if heads == 4 else 8
+
+    def baseline():
+        qh = merge.prep_q_rot(query, hkv, True)
+        partials = decoder.decode_fp4_paged(*cache, qh, *scale, 16, True, 0, padded_heads)
+        return merger.merge(*partials).view(1, hkv, padded_heads, 128)[:, :, :heads].reshape_as(query)
+
+    def overlapped():
+        partials = decoder.decode_mxfp4_paged_q(*cache, query, *scale, 16, heads)
+        return merger.merge_mxfp4(*partials, heads)
+
+    _check(overlapped(), baseline(), torch.int16)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = overlapped()
+    for length in (0, 257, 4095, 9025):
+        cache[2].fill_(length)
+        query.mul_(0.875)
+        graph.replay()
+        _check(actual, baseline(), torch.int16)
+
+
+@torch.inference_mode()
 @pytest.mark.parametrize("heads", (3, 7))
 @pytest.mark.parametrize("qkv_view", (False, True))
 def test_h800_mxfp4_fused_query_and_merge(heads, qkv_view):
