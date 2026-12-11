@@ -87,6 +87,13 @@ accumulation order. The schedule uses the existing KV page layout, split boundar
 merge. Select the MXFP4 path in the vLLM plugin with `KV4_VLLM=1 KV4_RECIPE=0 KV4_FORMAT=mxfp4`
 and `--kv-cache-dtype ultraquant_4bit --block-size 64`.
 
+### H800 paged MXFP4 decode
+
+On NVIDIA H800, the producer starts loading the first KV tile while the consumer warps
+initialize Q and P with 16-byte vector accesses. The kernel uses the existing MXFP4 page
+layout, FP16 math, split boundaries, and merge. The vLLM options above enable this path
+on H800. For the eight-head kernel, the page table must bound each split to 4096 tokens.
+
 ## Layout
 
 | Path | Contents |

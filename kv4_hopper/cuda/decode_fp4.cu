@@ -167,7 +167,7 @@ __device__ __forceinline__ uint32_t mx_hi(uint32_t x, uint32_t negB) { return __
 // 4..7 are zero padding and lanes t = 2, 3 take row g + 8 of heads 0..3 (shuffle), with G = 8 every lane owns heads
 // 2t, 2t + 1 over both rows g and g + 8, so the softmax work per lane doubles and the tensor-core work is unchanged.
 template <int NST, bool MX, bool ILP, int DIAG = 0, bool PAGED = false, int G = 4, int ABL = 7,
-          bool H20_MX = false>
+          bool H20_MX = false, bool H800_MX = false>
 __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t* __restrict__ kp,   // (B,HKV,S,64)
                                                                 const uint8_t* __restrict__ ksc,  // (B,HKV,S,8)
                                                                 const uint8_t* __restrict__ vp,
@@ -193,6 +193,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
   uint64_t* full = reinterpret_cast<uint64_t*>(s_lc + 16 * G);
   uint64_t* empty = full + NST;
   static_assert(!H20_MX || (PAGED && MX && DIAG == 0 && ABL == 7 && !ILP));
+  static_assert(!H800_MX || (PAGED && MX && DIAG == 0 && ABL == 7 && !ILP && !H20_MX));
   constexpr bool QK_HALF_PIPE = H20_MX && G == 4;
 
   const int split = blockIdx.x, h = blockIdx.y, b = blockIdx.z, splits = gridDim.x;
@@ -216,33 +217,72 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
     }
   }
 
-  for (int i = tid; i < NPAD * D; i += NTHREADS) {
-    const int n = i / D, dim = i % D;
-    s_q[(dim / 8) * 64 + n * 8 + dim % 8] = qh[bh * NPAD * D + i];
-  }
-  for (int i = tid; i < 2 * NPAD * HALF; i += NTHREADS) s_p[i] = __float2half(0.f);
-  if (tid == 0) {
+  auto init_pipeline = [&]() {
+#pragma unroll
     for (int s = 0; s < NST; ++s) {
       mbar_init(&full[s], 1);
       mbar_init(&empty[s], NCWARPS);
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  };
+
+  if constexpr (H800_MX) {
+    // Slot zero can start loading while consumers initialize the disjoint Q/P region.
+    // The first producer reuse of this slot still waits for the usual empty phase.
+    if (tid == NCWARPS * 32) {
+      init_pipeline();
+      fence_proxy_async();
+      const int pg0 = g0 * 4;
+      const int nvalid = min(4, (len - pg0 * 64 + 63) / 64);
+      mbar_expect_tx(&full[0], nvalid * PAGE_BYTES);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (j < nvalid) {
+          const int id = block_table[(size_t)b * max_pages + pg0 + j];
+          bulk_g2s(s_k + j * PAGE_BYTES, pages + ((size_t)id * HKV + h) * PAGE_BYTES, PAGE_BYTES, &full[0]);
+        }
+      }
+    }
+  }
+
+  if constexpr (H800_MX) {
+    // A 16-byte Q fragment is contiguous in both layouts. Transpose the
+    // fragment indices instead of scattering each half element separately.
+    constexpr int VECTOR_WIDTH = sizeof(uint4) / sizeof(__half);
+    constexpr int FRAGMENTS_PER_HEAD = D / VECTOR_WIDTH;
+    constexpr int Q_FRAGMENTS = NPAD * FRAGMENTS_PER_HEAD;
+    if (tid < Q_FRAGMENTS) {
+      const auto* q = reinterpret_cast<const uint4*>(qh) + bh * Q_FRAGMENTS;
+      reinterpret_cast<uint4*>(s_q)[(tid % FRAGMENTS_PER_HEAD) * NPAD + tid / FRAGMENTS_PER_HEAD] = q[tid];
+    }
+    static_assert(2 * NPAD * HALF / VECTOR_WIDTH <= NTHREADS);
+    if (tid < 2 * NPAD * HALF / VECTOR_WIDTH) reinterpret_cast<uint4*>(s_p)[tid] = uint4{};
+  } else {
+    for (int i = tid; i < NPAD * D; i += NTHREADS) {
+      const int n = i / D, dim = i % D;
+      s_q[(dim / 8) * 64 + n * 8 + dim % 8] = qh[bh * NPAD * D + i];
+    }
+    for (int i = tid; i < 2 * NPAD * HALF; i += NTHREADS) s_p[i] = __float2half(0.f);
+  }
+  if constexpr (!H800_MX) {
+    if (tid == 0) init_pipeline();
   }
   fence_proxy_async();
   __syncthreads();
 
   if (warp == NCWARPS) {
-    if (lane == 0) {
+    constexpr int first_stage = H800_MX ? 1 : 0;
+    if (lane == 0 && (!H800_MX || niter > first_stage)) {
       const size_t row0 = bh * S + tok0;
       int nxt[4] = {0, 0, 0, 0};  // PAGED: page ids of the next stage
       if constexpr (PAGED) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const int pj = g0 * 4 + j;
+          const int pj = (g0 + first_stage) * 4 + j;
           nxt[j] = pj * 64 < len ? (DIAG >= 3 ? b * max_pages + pj : block_table[(size_t)b * max_pages + pj]) : 0;
         }
       }
-      for (int it = 0; it < niter; ++it) {
+      for (int it = first_stage; it < niter; ++it) {
         const int s = it % NST;
         mbar_wait_sleep(&empty[s], ((it / NST) & 1) ^ 1);
         if constexpr (PAGED) {
@@ -822,7 +862,7 @@ void launch_abl(const torch::Tensor& kp, const torch::Tensor& ksc, const torch::
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "decode_fp4_abl launch failed");
 }
 
-template <bool MX, int DIAG = 0, int G = 4, bool H20_MX = false>
+template <bool MX, int DIAG = 0, int G = 4, bool H20_MX = false, bool H800_MX = false>
 void launch_paged(const torch::Tensor& pages, const torch::Tensor& block_table, const torch::Tensor& seq_lens,
                   const torch::Tensor& qh, torch::Tensor& out_o, torch::Tensor& out_ml, int splits, float score_mul,
                   float out_mul, uint32_t negbk, uint32_t negbv) {
@@ -830,7 +870,7 @@ void launch_paged(const torch::Tensor& pages, const torch::Tensor& block_table, 
   const int B = seq_lens.size(0), max_pages = block_table.size(1);
   const int HKV = DIAG == 5 ? pages.size(0) : pages.size(1), npool = DIAG == 5 ? pages.size(1) : 0;
   constexpr size_t smem = smem_bytes<NST, MX, G>() + (H20_MX ? NST * STAGE * sizeof(uint2) : 0);
-  auto kern = decode_nvfp4_kernel<NST, MX, false, DIAG, true, G, 7, H20_MX>;
+  auto kern = decode_nvfp4_kernel<NST, MX, false, DIAG, true, G, 7, H20_MX, H800_MX>;
   static bool configured = false;
   if (!configured) {
     TORCH_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess);
@@ -899,14 +939,30 @@ std::vector<torch::Tensor> decode_fp4_paged(torch::Tensor pages, torch::Tensor b
   auto out_ml = torch::empty({B, HKV, splits, gqa, 2}, qh.options().dtype(torch::kFloat));
   const float sm = (float)score_mul, om = (float)out_mul;
   const uint32_t bk = (uint32_t)negbk, bv = (uint32_t)negbv;
-  // H20's MXFP4 schedule uses the existing KV layout and split boundaries.
-  if (mx && diag == 0 && std::string_view(at::cuda::getDeviceProperties(pages.get_device())->name) == "NVIDIA H20") {
-    if (gqa == 8) {
-      launch_paged<true, 0, 8, true>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv);
-    } else {
-      launch_paged<true, 0, 4, true>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv);
+  if (mx && diag == 0) {
+    const std::string_view device = at::cuda::getDeviceProperties(pages.get_device())->name;
+    // The 8-head specialization wins on short splits. The table width bounds
+    // pages per split without reading a sequence length back from the device.
+    constexpr int H800_GQA8_MAX_PAGES_PER_SPLIT = 64;  // 16 stages, or 4096 tokens
+    if (device == "NVIDIA H800" &&
+        (gqa == 4 || block_table.size(1) <= H800_GQA8_MAX_PAGES_PER_SPLIT * splits) &&
+        reinterpret_cast<uintptr_t>(qh.data_ptr()) % alignof(uint4) == 0) {
+      if (gqa == 8) {
+        launch_paged<true, 0, 8, false, true>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv);
+      } else {
+        launch_paged<true, 0, 4, false, true>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv);
+      }
+      return {out_o, out_ml};
     }
-    return {out_o, out_ml};
+    // H20's MXFP4 schedule uses the existing KV layout and split boundaries.
+    if (device == "NVIDIA H20") {
+      if (gqa == 8) {
+        launch_paged<true, 0, 8, true>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv);
+      } else {
+        launch_paged<true, 0, 4, true>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv);
+      }
+      return {out_o, out_ml};
+    }
   }
 #define KV4_PAGED(MXV, DG) launch_paged<MXV, DG>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv)
   if (gqa == 8) { if (mx) launch_paged<true, 0, 8>(pages, block_table, seq_lens, qh, out_o, out_ml, splits, sm, om, bk, bv);
