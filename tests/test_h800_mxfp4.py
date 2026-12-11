@@ -80,6 +80,31 @@ def test_h800_mxfp4_store_projection_views(n, layout):
     assert torch.equal(actual, expected)
 
 
+@torch.inference_mode()
+def test_h800_mxfp4_store_with_nonstandard_value_word_pairs(monkeypatch):
+    torch.manual_seed(91)
+    monkeypatch.setenv("KV4_STORE_V1", "1")
+    n, hkv = 67, 4
+    projection = torch.randn(n, 9 * hkv, 128, device="cuda", dtype=torch.bfloat16)
+    key, value = projection[:, -2 * hkv : -hkv], projection[:, -hkv:]
+    slots = torch.arange(n, device="cuda", dtype=torch.int64)
+    store = StoreMXFP4("cuda", rot_k=True, c=0.156)
+    tables = list(store.tabs)
+    for i in (2, 3):
+        layout = tables[i].view(64, 128).clone()
+        layout[:, [0, 19, 32]] = layout[:, [19, 32, 0]]
+        tables[i] = layout.view_as(tables[i])
+    store.tabs = tuple(tables)
+
+    initial = torch.randint(0, 256, (2, hkv, 8704), device="cuda", dtype=torch.uint8)
+    actual, expected = initial.clone(), initial.clone()
+    store(key, value, slots, actual)
+    store_fp4.ext().store_mxfp4(
+        key.contiguous(), value.contiguous(), slots, expected, *store.tabs, store.empty, store.rot_k, store.c
+    )
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("heads", (4, 7))
 def test_h800_mxfp4_split16_merge_with_few_heads(heads):
     torch.manual_seed(79)

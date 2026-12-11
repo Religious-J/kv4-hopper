@@ -249,7 +249,7 @@ __device__ __forceinline__ void store_v_c2(const __nv_bfloat16* __restrict__ val
 // When all 4 tokens of the quad are in this batch at contiguous indices (n + slot offset), the warp of the first one
 // quantizes all 4 and stores the 64 words whole (no read, no atomics); the other 3 warps skip V. Otherwise every
 // token writes its own bits with atomics as before. The bytes written are the same either way.
-template <bool NV, bool QUAD, bool K8 = false, bool C2 = false, bool H800_STORE = false, int WARPS = 4>
+template <bool NV, bool QUAD, bool K8 = false, bool C2 = false, bool H800_STORE = false, int WARPS = 4, bool SPLIT_KV = false>
 __global__ void __launch_bounds__(32 * WARPS) store_fp4_kernel(
     const __nv_bfloat16* __restrict__ key, const __nv_bfloat16* __restrict__ value, const int64_t* __restrict__ slots,
     uint8_t* __restrict__ pages, const int* __restrict__ kword, const uint32_t* __restrict__ kbits,
@@ -261,6 +261,7 @@ __global__ void __launch_bounds__(32 * WARPS) store_fp4_kernel(
   static_assert(!K8 || NV, "K8 is an NVFP4 variant");
   static_assert(!C2 || K8, "C2 is a K8 variant");
   static_assert(!H800_STORE || !NV);
+  static_assert(!SPLIT_KV || H800_STORE);
   constexpr int NGK = K8 ? 4 : L::NG, GLK = K8 ? 8 : L::GL;  // K scale groups per token, lanes per K group
   __shared__ uint32_t krow[WARPS][16];
   const int w = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -279,8 +280,7 @@ __global__ void __launch_bounds__(32 * WARPS) store_fp4_kernel(
   float x[4];
   int code[4];
   // A small H800 update assigns K and V to independent CTAs.
-  const bool split_kv = H800_STORE && gridDim.y == 2;
-  if (!split_kv || blockIdx.y == 0) {
+  if (!SPLIT_KV || blockIdx.y == 0) {
     // ---- K
     if (lane < 16) krow[w][lane] = 0;
     __syncwarp();
@@ -315,7 +315,7 @@ __global__ void __launch_bounds__(32 * WARPS) store_fp4_kernel(
     if (lane < 16) reinterpret_cast<uint32_t*>(pg)[o * 16 + lane] = krow[w][lane];
     if (lane % GLK == 0) pg[L::KS + kspos[o * NGK + lane / GLK]] = sk;
 
-    if (split_kv) return;
+    if constexpr (SPLIT_KV) return;
   }
   // ---- V
   if constexpr (C2) {  // 11-22: token-axis scales, the group's first token in this batch writes the group
@@ -370,8 +370,24 @@ __global__ void __launch_bounds__(32 * WARPS) store_fp4_kernel(
   for (int j = 0; j < 4; ++j) {
     const int t = o * D + lane * 4 + j;
     const uint32_t b = vbits[t];
-    atomicAnd(&vw[vword[t]], ~mask_of(b));
-    atomicOr(&vw[vword[t]], place(code[j], b));
+    const int word = vword[t];
+    const uint32_t mask = mask_of(b), bits = place(code[j], b);
+    // In the standard layout, dims d and d+8 occupy disjoint bits in
+    // the same word. Reduce the atomic updates to one lane per pair.
+    if constexpr (H800_STORE && !SPLIT_KV) {
+      const uint32_t peer_mask = __shfl_xor_sync(0xffffffffu, mask, 2);
+      const uint32_t peer_bits = __shfl_xor_sync(0xffffffffu, bits, 2);
+      const int peer_word = __shfl_xor_sync(0xffffffffu, word, 2);
+      if (peer_word == word && (mask & peer_mask) == 0) {
+        if (!(lane & 2)) {
+          atomicAnd(&vw[word], ~(mask | peer_mask));
+          atomicOr(&vw[word], bits | peer_bits);
+        }
+        continue;
+      }
+    }
+    atomicAnd(&vw[word], ~mask);
+    atomicOr(&vw[word], bits);
   }
   if (lane % L::GL == 0) pg[L::VS + vspos[o * L::NG + lane / L::GL]] = sv;
 }
@@ -407,9 +423,12 @@ static void store_impl(torch::Tensor key, torch::Tensor value, torch::Tensor slo
   if (N == 0) return;
   const int items = N * HKV;
   const bool quad = !getenv("KV4_STORE_V1");  // 11-13: KV4_STORE_V1=1 keeps the all-atomic V write
-  const bool one_warp = h800_store && items <= H800_ONE_WARP_MAX_ITEMS;
-  auto kern = one_warp ? (quad ? store_fp4_kernel<false, true, false, false, true, 1>
-                               : store_fp4_kernel<false, false, false, false, true, 1>)
+  const bool split_kv = h800_store && items <= H800_SPLIT_KV_MAX_ITEMS;
+  const bool one_warp = split_kv && items <= H800_ONE_WARP_MAX_ITEMS;
+  auto kern = one_warp ? (quad ? store_fp4_kernel<false, true, false, false, true, 1, true>
+                               : store_fp4_kernel<false, false, false, false, true, 1, true>)
+            : split_kv ? (quad ? store_fp4_kernel<false, true, false, false, true, 4, true>
+                               : store_fp4_kernel<false, false, false, false, true, 4, true>)
             : h800_store ? (quad ? store_fp4_kernel<false, true, false, false, true>
                                   : store_fp4_kernel<false, false, false, false, true>)
             : c2 ? store_fp4_kernel<true, false, true, true>
@@ -417,7 +436,6 @@ static void store_impl(torch::Tensor key, torch::Tensor value, torch::Tensor slo
             : nv ? (quad ? store_fp4_kernel<true, true> : store_fp4_kernel<true, false>)
                  : (quad ? store_fp4_kernel<false, true> : store_fp4_kernel<false, false>);
   const int warps = one_warp ? 1 : 4;
-  const bool split_kv = h800_store && items <= H800_SPLIT_KV_MAX_ITEMS;
   const dim3 grid((items + warps - 1) / warps, split_kv ? 2 : 1);
   kern<<<grid, 32 * warps, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const __nv_bfloat16*>(key.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(value.data_ptr()),

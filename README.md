@@ -103,7 +103,8 @@ warp-level FP16 MMA for PV. Near the L2 capacity crossover, the producer priorit
 evicting streamed KV pages based on the sequence lengths seen by the kernel.
 
 The H800 MXFP4 cache writer reads K and V projection views directly and quantizes
-them in separate CTAs for small updates. The split merge uses four CTAs per head
+them in separate CTAs for small updates. Larger strided updates combine the V bits
+that share a word before issuing atomics. The split merge uses four CTAs per head
 when few query heads share sixteen KV splits.
 
 ## Layout
