@@ -279,6 +279,7 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
         splits = max(1, min(cap, _SPLIT_CTAS // max(1, b * self.num_kv_heads)))
         hk, g = self.num_kv_heads, self.num_heads // self.num_kv_heads
         gk = 4 if g <= 4 else 8  # 11-12: the kernel runs 4 or 8 heads per kv head; q is zero-padded to that
+        use_mxfp4_merge = gk != g
         if getattr(self, "_kv4_c2", False):  # 11-22 C2: q prep as C1; the kernel masks valid sinks, the merge adds them
             from kv4_hopper.cuda import decode_fp4_k8 as k8
             q8, qs, _ = mg.prep_q_rot8(query, hk, True)
@@ -328,6 +329,8 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
                     if decode_q is not None:
                         partials = decode_q(pages, attn_metadata.block_table, attn_metadata.seq_lens,
                                             query, *self._kv4_args, splits, g)
+                        if partials is not None and splits == 16 and b * hk * g <= 64:
+                            use_mxfp4_merge = True
             if partials is None:
                 qh = (torch.empty((b, hk, 8, query.shape[-1]), dtype=torch.float16, device=query.device)
                       if "prep" in _ABL_SKIP else mg.prep_q_rot(query, hk, True))
@@ -354,7 +357,7 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
                 out = mg.ext().merge_sink_pool(*margs)
             return out.to(query.dtype)
         merger = mg.ext()
-        if gk != g and not self._kv4_nv and not _ABL_SKIP:
+        if use_mxfp4_merge and not self._kv4_nv and not _ABL_SKIP:
             merge_mxfp4 = getattr(merger, "merge_mxfp4", None)
             if merge_mxfp4 is not None:
                 out = merge_mxfp4(o, ml, g)

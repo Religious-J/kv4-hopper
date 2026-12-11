@@ -109,13 +109,20 @@ class StoreMXFP4:
         self.tabs = [x.to(device) for x in tables()]
         self.rot_k, self.c = rot_k, float(c)
         self.empty = torch.empty(0, device=device, dtype=torch.float32)
+        self._h800 = self.empty.is_cuda and torch.cuda.get_device_name(self.empty.device) == "NVIDIA H800"
 
     def __call__(self, key, value, slots, pages, mu=None):
         """key, value (N, HKV, 128) bf16; slots (N) int64 = page * 64 + offset (-1: skip); pages
         (num_pages, HKV, 8704) uint8; mu: optional fp32 (HKV, 128) K mean to remove (the sink keys must then be
         stored as k - mu too)."""
-        ext().store_mxfp4(key.contiguous(), value.contiguous(), slots.contiguous(), pages, *self.tabs,
-                          self.empty if mu is None else mu.float().contiguous(), self.rot_k, self.c)
+        native = ext()
+        slots = slots.contiguous()
+        mean = self.empty if mu is None else mu.float().contiguous()
+        if self._h800:
+            store_h800 = getattr(native, "store_mxfp4_h800", None)
+            if store_h800 is not None and store_h800(key, value, slots, pages, *self.tabs, mean, self.rot_k, self.c):
+                return
+        native.store_mxfp4(key.contiguous(), value.contiguous(), slots, pages, *self.tabs, mean, self.rot_k, self.c)
 
     @staticmethod
     def decode_args(sm: float):

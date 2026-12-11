@@ -5,7 +5,7 @@ import math
 import pytest
 import torch
 
-from kv4_hopper.cuda import decode_fp4, merge
+from kv4_hopper.cuda import decode_fp4, merge, store_fp4
 from kv4_hopper.cuda.store_fp4 import StoreMXFP4
 
 pytestmark = pytest.mark.skipif(
@@ -37,6 +37,65 @@ def _cache(hkv, lengths, table_pages):
 def _check(actual, expected, bit_dtype):
     assert actual.shape == expected.shape and actual.dtype == expected.dtype
     assert torch.equal(actual.view(bit_dtype), expected.view(bit_dtype))
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize(("n", "layout"), ((1, "contiguous"), (33, "qkv"), (67, "qkv"), (64, "gapped")))
+def test_h800_mxfp4_store_projection_views(n, layout):
+    torch.manual_seed(83)
+    hkv = 4
+    if layout == "qkv":
+        projection = torch.randn(n, 9 * hkv, 128, device="cuda", dtype=torch.bfloat16)
+        key, value = projection[:, -2 * hkv : -hkv], projection[:, -hkv:]
+    else:
+        width = 256 if layout == "gapped" else 128
+        key, value = [torch.randn(n, hkv, width, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+        if layout == "gapped":
+            key, value = key[..., ::2], value[..., ::2]
+    store = StoreMXFP4("cuda", rot_k=True, c=0.156)
+    slots = torch.arange(n, device="cuda", dtype=torch.int64)
+    slots[1::13] = -1
+    mu = torch.randn(hkv, 128, device="cuda")
+    initial = torch.randint(0, 256, ((n + 63) // 64 + 2, hkv, 8704), device="cuda", dtype=torch.uint8)
+    actual, expected = initial.clone(), initial.clone()
+
+    def reference():
+        store_fp4.ext().store_mxfp4(
+            key.contiguous(), value.contiguous(), slots, expected, *store.tabs, mu, store.rot_k, store.c
+        )
+
+    store(key, value, slots, actual, mu)
+    reference()
+    assert torch.equal(actual, expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        store(key, value, slots, actual, mu)
+    actual.copy_(initial)
+    expected.copy_(initial)
+    slots.copy_(torch.where(slots < 0, slots, slots + 64))
+    key.mul_(0.75)
+    value.mul_(1.125)
+    graph.replay()
+    reference()
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("heads", (4, 7))
+def test_h800_mxfp4_split16_merge_with_few_heads(heads):
+    torch.manual_seed(79)
+    hkv = 4
+    padded_heads = 4 if heads == 4 else 8
+    partials = torch.randn(1, hkv, 16, padded_heads, 128, device="cuda")
+    stats = torch.randn(1, hkv, 16, padded_heads, 2, device="cuda")
+    stats[..., 1].abs_()
+    stats[:, :, 5, :, 0] = -torch.inf
+    stats[:, :, 5, :, 1] = 0
+    merger = merge.ext()
+    expected = merger.merge(partials, stats).reshape(1, hkv, padded_heads, 128)
+    expected = expected[:, :, :heads].reshape(1, hkv * heads, 128)
+    actual = merger.merge_mxfp4(partials, stats, heads)
+    assert actual is not None
+    _check(actual, expected, torch.int16)
 
 
 @torch.inference_mode()

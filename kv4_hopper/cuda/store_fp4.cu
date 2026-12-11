@@ -37,6 +37,7 @@
 // that is written whole in one call (prefill) is exactly nvfp4_t32; one that fills over several calls has the same
 // final scale (max of the rounded maxima = rounding of the max) and differs only in the re-encoded old codes (a second
 // rounding). Requires in-order appends per sequence; a token may not be rewritten after later tokens of its group.
+#include <string_view>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
@@ -248,65 +249,74 @@ __device__ __forceinline__ void store_v_c2(const __nv_bfloat16* __restrict__ val
 // When all 4 tokens of the quad are in this batch at contiguous indices (n + slot offset), the warp of the first one
 // quantizes all 4 and stores the 64 words whole (no read, no atomics); the other 3 warps skip V. Otherwise every
 // token writes its own bits with atomics as before. The bytes written are the same either way.
-template <bool NV, bool QUAD, bool K8 = false, bool C2 = false>
-__global__ void __launch_bounds__(128) store_fp4_kernel(
+template <bool NV, bool QUAD, bool K8 = false, bool C2 = false, bool H800_STORE = false, int WARPS = 4>
+__global__ void __launch_bounds__(32 * WARPS) store_fp4_kernel(
     const __nv_bfloat16* __restrict__ key, const __nv_bfloat16* __restrict__ value, const int64_t* __restrict__ slots,
     uint8_t* __restrict__ pages, const int* __restrict__ kword, const uint32_t* __restrict__ kbits,
     const int* __restrict__ vword, const uint32_t* __restrict__ vbits, const int* __restrict__ kspos,
     const int* __restrict__ vspos, const float* __restrict__ mu, int N, int HKV, bool rot, float c, float tsk,
-    float tsv) {
+    float tsv, int64_t k_batch_stride, int64_t k_head_stride,
+    int64_t v_batch_stride, int64_t v_head_stride) {
   using L = Lay<NV>;
   static_assert(!K8 || NV, "K8 is an NVFP4 variant");
   static_assert(!C2 || K8, "C2 is a K8 variant");
+  static_assert(!H800_STORE || !NV);
   constexpr int NGK = K8 ? 4 : L::NG, GLK = K8 ? 8 : L::GL;  // K scale groups per token, lanes per K group
-  __shared__ uint32_t krow[4][16];
+  __shared__ uint32_t krow[WARPS][16];
   const int w = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const int item = blockIdx.x * 4 + w;  // (token, head)
+  const int item = blockIdx.x * WARPS + w;  // (token, head)
   const bool live = item < N * HKV;
   const int n = live ? item / HKV : 0, h = item % HKV;
   const int64_t slot = live ? slots[n] : -1;
-  if (lane < 16) krow[w][lane] = 0;
-  __syncwarp();
   if (slot < 0) return;  // padding token (vLLM: slot -1); whole warp leaves together
   const int64_t page = slot / PAGE;
   const int o = (int)(slot % PAGE);
   uint8_t* pg = pages + ((size_t)page * HKV + h) * L::PB;
   const size_t src = ((size_t)n * HKV + h) * D + lane * 4;
+  const int64_t ksrc = H800_STORE ? n * k_batch_stride + h * k_head_stride + lane * 4 : src;
+  const int64_t vsrc = H800_STORE ? n * v_batch_stride + h * v_head_stride + lane * 4 : src;
 
-  // ---- K
   float x[4];
-#pragma unroll
-  for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(key[src + j]) - (mu ? mu[h * D + lane * 4 + j] : 0.f);
-  if (rot) {  // Sylvester Hadamard / sqrt(128), the same butterflies as merge.cu prep_q_rot
-    float a = x[0], b = x[1], cc = x[2], e = x[3];
-    x[0] = a + b; x[1] = a - b; x[2] = cc + e; x[3] = cc - e;
-    a = x[0]; b = x[1]; cc = x[2]; e = x[3];
-    x[0] = a + cc; x[1] = b + e; x[2] = a - cc; x[3] = b - e;
-#pragma unroll
-    for (int s = 1; s < 32; s <<= 1) {
-      const bool upper = lane & s;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const float p = __shfl_xor_sync(0xffffffffu, x[j], s);
-        x[j] = upper ? p - x[j] : x[j] + p;
-      }
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) x[j] *= 0.08838834764831845f;
-  }
   int code[4];
-  uint8_t sk;
-  if constexpr (NV) quant4_nv<GLK>(x, tsk, code, sk);
-  else { int ek; quant4(x, c, code, ek); sk = (uint8_t)(ek + 127); }
+  // A small H800 update assigns K and V to independent CTAs.
+  const bool split_kv = H800_STORE && gridDim.y == 2;
+  if (!split_kv || blockIdx.y == 0) {
+    // ---- K
+    if (lane < 16) krow[w][lane] = 0;
+    __syncwarp();
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const int d = lane * 4 + j;
-    atomicOr(&krow[w][kword[d]], place(code[j], kbits[d]));
-  }
-  __syncwarp();
-  if (lane < 16) reinterpret_cast<uint32_t*>(pg)[o * 16 + lane] = krow[w][lane];
-  if (lane % GLK == 0) pg[L::KS + kspos[o * NGK + lane / GLK]] = sk;
+    for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(key[ksrc + j]) - (mu ? mu[h * D + lane * 4 + j] : 0.f);
+    if (rot) {  // Sylvester Hadamard / sqrt(128), the same butterflies as merge.cu prep_q_rot
+      float a = x[0], b = x[1], cc = x[2], e = x[3];
+      x[0] = a + b; x[1] = a - b; x[2] = cc + e; x[3] = cc - e;
+      a = x[0]; b = x[1]; cc = x[2]; e = x[3];
+      x[0] = a + cc; x[1] = b + e; x[2] = a - cc; x[3] = b - e;
+#pragma unroll
+      for (int s = 1; s < 32; s <<= 1) {
+        const bool upper = lane & s;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float p = __shfl_xor_sync(0xffffffffu, x[j], s);
+          x[j] = upper ? p - x[j] : x[j] + p;
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) x[j] *= 0.08838834764831845f;
+    }
+    uint8_t sk;
+    if constexpr (NV) quant4_nv<GLK>(x, tsk, code, sk);
+    else { int ek; quant4(x, c, code, ek); sk = (uint8_t)(ek + 127); }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int d = lane * 4 + j;
+      atomicOr(&krow[w][kword[d]], place(code[j], kbits[d]));
+    }
+    __syncwarp();
+    if (lane < 16) reinterpret_cast<uint32_t*>(pg)[o * 16 + lane] = krow[w][lane];
+    if (lane % GLK == 0) pg[L::KS + kspos[o * NGK + lane / GLK]] = sk;
 
+    if (split_kv) return;
+  }
   // ---- V
   if constexpr (C2) {  // 11-22: token-axis scales, the group's first token in this batch writes the group
     store_v_c2(value, slots, pg, n, N, HKV, h, slot, o, lane, tsv);
@@ -328,7 +338,9 @@ __global__ void __launch_bounds__(128) store_fp4_kernel(
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int mo = qb + (i & 1) + 8 * (i >> 1);
-        const size_t s2 = ((size_t)(n + (mo - o)) * HKV + h) * D + lane * 4;
+        const size_t s2 = H800_STORE
+            ? (n + (mo - o)) * v_batch_stride + h * v_head_stride + lane * 4
+            : ((size_t)(n + (mo - o)) * HKV + h) * D + lane * 4;
 #pragma unroll
         for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(value[s2 + j]);
         uint8_t sv;
@@ -349,7 +361,7 @@ __global__ void __launch_bounds__(128) store_fp4_kernel(
     }
   }
 #pragma unroll
-  for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(value[src + j]);
+  for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(value[vsrc + j]);
   uint8_t sv;
   if constexpr (NV) quant4_nv(x, tsv, code, sv);
   else { int ev; quant4(x, c, code, ev); sv = (uint8_t)(ev + 127); }
@@ -365,13 +377,19 @@ __global__ void __launch_bounds__(128) store_fp4_kernel(
 }
 }  // namespace
 
+namespace {
+constexpr int H800_SPLIT_KV_MAX_ITEMS = 256;
+constexpr int H800_ONE_WARP_MAX_ITEMS = 128;
+}  // namespace
+
 static void store_impl(torch::Tensor key, torch::Tensor value, torch::Tensor slots, torch::Tensor pages,
                        torch::Tensor kword, torch::Tensor kbits, torch::Tensor vword, torch::Tensor vbits,
                        torch::Tensor kspos, torch::Tensor vspos, torch::Tensor mu, bool rot, double c, bool nv,
-                       double tsk, double tsv, bool k8, bool c2 = false) {
-  TORCH_CHECK(key.is_cuda() && key.is_contiguous() && key.scalar_type() == torch::kBFloat16 && key.dim() == 3 &&
-              key.size(2) == D);
-  TORCH_CHECK(value.sizes() == key.sizes() && value.is_contiguous() && value.scalar_type() == torch::kBFloat16);
+                       double tsk, double tsv, bool k8, bool c2 = false, bool h800_store = false) {
+  TORCH_CHECK(key.is_cuda() && key.scalar_type() == torch::kBFloat16 && key.dim() == 3 && key.size(2) == D);
+  TORCH_CHECK(h800_store ? key.stride(2) == 1 : key.is_contiguous());
+  TORCH_CHECK(value.sizes() == key.sizes() && value.scalar_type() == torch::kBFloat16);
+  TORCH_CHECK(h800_store ? value.stride(2) == 1 : value.is_contiguous());
   TORCH_CHECK(slots.is_contiguous() && slots.scalar_type() == torch::kInt64 && slots.numel() == key.size(0));
   const int N = key.size(0), HKV = key.size(1);
   TORCH_CHECK(pages.is_contiguous() && pages.scalar_type() == torch::kUInt8 && pages.size(1) == HKV &&
@@ -389,16 +407,24 @@ static void store_impl(torch::Tensor key, torch::Tensor value, torch::Tensor slo
   if (N == 0) return;
   const int items = N * HKV;
   const bool quad = !getenv("KV4_STORE_V1");  // 11-13: KV4_STORE_V1=1 keeps the all-atomic V write
-  auto kern = c2 ? store_fp4_kernel<true, false, true, true>
+  const bool one_warp = h800_store && items <= H800_ONE_WARP_MAX_ITEMS;
+  auto kern = one_warp ? (quad ? store_fp4_kernel<false, true, false, false, true, 1>
+                               : store_fp4_kernel<false, false, false, false, true, 1>)
+            : h800_store ? (quad ? store_fp4_kernel<false, true, false, false, true>
+                                  : store_fp4_kernel<false, false, false, false, true>)
+            : c2 ? store_fp4_kernel<true, false, true, true>
             : k8 ? (quad ? store_fp4_kernel<true, true, true> : store_fp4_kernel<true, false, true>)
             : nv ? (quad ? store_fp4_kernel<true, true> : store_fp4_kernel<true, false>)
                  : (quad ? store_fp4_kernel<false, true> : store_fp4_kernel<false, false>);
-  kern<<<(items + 3) / 4, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+  const int warps = one_warp ? 1 : 4;
+  const bool split_kv = h800_store && items <= H800_SPLIT_KV_MAX_ITEMS;
+  const dim3 grid((items + warps - 1) / warps, split_kv ? 2 : 1);
+  kern<<<grid, 32 * warps, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const __nv_bfloat16*>(key.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(value.data_ptr()),
       slots.data_ptr<int64_t>(), pages.data_ptr<uint8_t>(), kword.data_ptr<int>(),
       reinterpret_cast<const uint32_t*>(kbits.data_ptr<int>()), vword.data_ptr<int>(),
       reinterpret_cast<const uint32_t*>(vbits.data_ptr<int>()), kspos.data_ptr<int>(), vspos.data_ptr<int>(), mup, N,
-      HKV, rot, (float)c, (float)tsk, (float)tsv);
+      HKV, rot, (float)c, (float)tsk, (float)tsv, key.stride(0), key.stride(1), value.stride(0), value.stride(1));
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "store_fp4 launch failed");
 }
 
@@ -421,6 +447,20 @@ void store_fp4_c2(torch::Tensor key, torch::Tensor value, torch::Tensor slots, t
                   torch::Tensor vspos, torch::Tensor mu, bool rot, double tsk, double tsv) {
   store_impl(key, value, slots, pages, kword, kbits, vword, vbits, kspos, vspos, mu, rot, 0.0, true, tsk, tsv, true,
              true);
+}
+
+bool store_mxfp4_h800(torch::Tensor key, torch::Tensor value, torch::Tensor slots, torch::Tensor pages,
+                      torch::Tensor kword, torch::Tensor kbits, torch::Tensor vword, torch::Tensor vbits,
+                      torch::Tensor kspos, torch::Tensor vspos, torch::Tensor mu, bool rot, double c) {
+  if (!key.is_cuda() ||
+      std::string_view(at::cuda::getDeviceProperties(key.get_device())->name) != "NVIDIA H800") return false;
+  if (key.dim() != 3 || value.dim() != 3 || key.stride(2) != 1 || value.stride(2) != 1) return false;
+  TORCH_CHECK(value.device() == key.device() && slots.device() == key.device() && pages.device() == key.device());
+  const bool use_fast_store = key.size(0) * key.size(1) <= H800_SPLIT_KV_MAX_ITEMS ||
+                              !key.is_contiguous() || !value.is_contiguous();
+  store_impl(key, value, slots, pages, kword, kbits, vword, vbits, kspos, vspos, mu, rot, c, false, 1.0, 1.0,
+             false, false, use_fast_store);
+  return true;
 }
 
 void store_mxfp4(torch::Tensor key, torch::Tensor value, torch::Tensor slots, torch::Tensor pages, torch::Tensor kword,
@@ -611,6 +651,7 @@ std::vector<torch::Tensor> dequant_mxfp4(torch::Tensor pages, torch::Tensor bloc
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("store_mxfp4_h800", &store_mxfp4_h800, "Store MXFP4 from BF16 K/V views on H800");
   m.def("store_mxfp4", &store_mxfp4, "quantize-on-write of new K/V tokens into 64-token MXFP4 pages (decode layout)");
   m.def("dequant_mxfp4", &dequant_mxfp4, "pages of one sequence -> K (rotated basis), V bf16 (continuation prefill)");
   m.def("store_fp4", &store_fp4, "store_mxfp4 for MXFP4 (nv=False) or NVFP4 (nv=True, tensor scales tsk, tsv)");

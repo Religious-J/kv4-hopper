@@ -66,6 +66,34 @@ __global__ void __launch_bounds__(WARPS * 32) merge_mxfp4_warp(
   dest[1] = __floats2bfloat162_rn(num.z / den, num.w / den);
 }
 
+// Keep all 16 split contributions in their original order. Four CTAs
+// per head expose more parallel work when the decode has few query heads.
+__global__ void __launch_bounds__(32) merge_mxfp4_small_split16(
+    const float* __restrict__ o, const float* __restrict__ ml, __nv_bfloat16* __restrict__ out,
+    int padded_heads, int live_heads) {
+  constexpr int SPLITS = 16;
+  constexpr unsigned MASK = 0xffffffffu;
+  const int lane = threadIdx.x, bh = blockIdx.x;
+  const int head = blockIdx.y / 4, dim = blockIdx.y % 4 * 32 + lane;
+  const size_t row = (static_cast<size_t>(bh) * SPLITS * padded_heads + head);
+  const float* stats = ml + row * 2;
+  const float m = lane < SPLITS ? stats[2 * lane * padded_heads] : -INFINITY;
+  float maximum = m;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1)
+    maximum = fmaxf(maximum, __shfl_xor_sync(MASK, maximum, offset));
+  const float w = lane < SPLITS ? exp2f(m - maximum) * stats[2 * lane * padded_heads + 1] : 0.f;
+  const float* values = o + row * D + dim;
+  float num = 0.f, den = 0.f;
+#pragma unroll
+  for (int i = 0; i < SPLITS; ++i) {
+    const float weight = __shfl_sync(MASK, w, i);
+    num += weight * values[i * padded_heads * D];
+    den += weight;
+  }
+  out[(static_cast<size_t>(bh) * live_heads + head) * D + dim] = __float2bfloat16(num / den);
+}
+
 // Attention sink in BF16 (11-11): the first `ns` tokens of each sequence are not in the 4-bit cache; they are kept in
 // BF16 (sk, sv: (B, HKV, ns, 128)) and joined here as one more partial, so the decode kernels' hot loops are untouched
 // (they read tokens [ns, len) only, as a sequence of length len - ns that starts on a page boundary).
@@ -528,6 +556,13 @@ std::optional<torch::Tensor> merge_mxfp4(torch::Tensor o, torch::Tensor ml, int6
   if (n == 0) return out;
   auto* ptr = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
   auto st = at::cuda::getCurrentCUDAStream();
+  if (o.size(2) == 16 && n <= 64) {
+    const dim3 grid(o.size(0) * o.size(1), heads * 4);
+    merge_mxfp4_small_split16<<<grid, 32, 0, st>>>(
+        o.data_ptr<float>(), ml.data_ptr<float>(), ptr, o.size(3), heads);
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess, "small split-16 merge launch failed");
+    return out;
+  }
   auto launch = [&](auto width) {
     constexpr int W = decltype(width)::value;
     merge_mxfp4_warp<W><<<(n + W - 1) / W, W * 32, 0, st>>>(
