@@ -154,6 +154,51 @@ def test_h800_mxfp4_single_request_split_overlap(heads):
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize(("heads", "splits"), ((4, 1), (7, 1), (4, 4), (7, 16)))
+def test_h800_mxfp4_decode_into_padded_output(heads, splits):
+    torch.manual_seed(101)
+    hkv = 4
+    cache, scale = _cache(hkv, (513,), 16)
+    query = torch.randn(1, hkv * heads, 128, dtype=torch.bfloat16, device="cuda")
+    padded = torch.full((3, hkv * heads, 128), -53.0, dtype=torch.bfloat16, device="cuda")
+    target = padded[1:2]
+    decoder, merger = decode_fp4.ext(), merge.ext()
+    compact = heads == 7
+
+    def expected():
+        if splits == 1:
+            return decoder.decode_mxfp4_paged_single_q(*cache, query, *scale, heads)
+        partials = decoder.decode_mxfp4_paged_q(*cache, query, *scale, splits, heads)
+        return merger.merge_mxfp4(*partials, heads) if compact else merger.merge(*partials)
+
+    def forward_into():
+        if splits == 1:
+            assert decoder.decode_mxfp4_paged_single_q_into(*cache, query, *scale, heads, target)
+        else:
+            partials = decoder.decode_mxfp4_paged_q(*cache, query, *scale, splits, heads)
+            assert merger.merge_mxfp4_into(*partials, heads, target, compact)
+
+    forward_into()
+    _check(target, expected(), torch.int16)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        forward_into()
+    query.mul_(1.125)
+    cache[2].fill_(257)
+    graph.replay()
+    _check(target, expected(), torch.int16)
+    assert (padded[0] == -53.0).all() and (padded[2] == -53.0).all()
+
+    if splits == 1:
+        assert not decoder.decode_mxfp4_paged_single_q_into(*cache, query, *scale, heads, query)
+    else:
+        partials = decoder.decode_mxfp4_paged_q(*cache, query, *scale, splits, heads)
+        storage = torch.full((1 + target.numel(),), -53.0, dtype=torch.bfloat16, device="cuda")
+        assert not merger.merge_mxfp4_into(*partials, heads, storage[1:].view_as(target), compact)
+        assert (storage == -53.0).all()
+
+
+@torch.inference_mode()
 @pytest.mark.parametrize("heads", (3, 7))
 @pytest.mark.parametrize("qkv_view", (False, True))
 def test_h800_mxfp4_fused_query_and_merge(heads, qkv_view):

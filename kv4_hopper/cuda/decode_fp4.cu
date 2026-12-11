@@ -1098,13 +1098,22 @@ bool check_h800_mxfp4_inputs(const torch::Tensor& pages, const torch::Tensor& bl
 
 // Specialized sink-free path. Returns nullopt so older architectures retain their normal dispatch.
 template <bool PREP_QUERY>
-std::optional<torch::Tensor> decode_mxfp4_paged_single(torch::Tensor pages, torch::Tensor block_table,
+std::optional<torch::Tensor> decode_mxfp4_paged_single_out(torch::Tensor pages, torch::Tensor block_table,
                                                       torch::Tensor seq_lens, torch::Tensor qh,
                                                       double score_mul, double out_mul, int64_t negbk,
-                                                      int64_t negbv, int64_t live_heads) {
+                                                      int64_t negbv, int64_t live_heads, torch::Tensor out = {}) {
   if (!check_h800_mxfp4_inputs<PREP_QUERY>(pages, block_table, seq_lens, qh, live_heads)) return std::nullopt;
 
-  auto out = torch::empty({seq_lens.size(0), pages.size(1) * live_heads, D}, qh.options().dtype(torch::kBFloat16));
+  const int64_t batch = seq_lens.size(0), heads = pages.size(1) * live_heads;
+  if (!out.defined()) {
+    out = torch::empty({batch, heads, D}, qh.options().dtype(torch::kBFloat16));
+  } else {
+    TORCH_CHECK(out.device() == qh.device() && out.is_contiguous() && out.dim() == 3 &&
+                out.size(0) == batch && out.size(1) == heads && out.size(2) == D &&
+                out.scalar_type() == torch::kBFloat16, "invalid H800 MXFP4 output buffer");
+    if (out.is_alias_of(qh) || out.is_alias_of(pages) || out.is_alias_of(block_table) ||
+        out.is_alias_of(seq_lens)) return std::nullopt;
+  }
   if (out.numel() == 0) return out;
 
   const float sm = static_cast<float>(score_mul), om = static_cast<float>(out_mul);
@@ -1121,6 +1130,15 @@ std::optional<torch::Tensor> decode_mxfp4_paged_single(torch::Tensor pages, torc
     launch_paged<true, 0, 8, false, false, true, PREP_QUERY>(pages, block_table, seq_lens, qh, out, unused, 1, sm, om, bk, bv, live_heads);
   }
   return out;
+}
+
+template <bool PREP_QUERY>
+std::optional<torch::Tensor> decode_mxfp4_paged_single(torch::Tensor pages, torch::Tensor block_table,
+                                                      torch::Tensor seq_lens, torch::Tensor qh,
+                                                      double score_mul, double out_mul, int64_t negbk,
+                                                      int64_t negbv, int64_t live_heads) {
+  return decode_mxfp4_paged_single_out<PREP_QUERY>(
+      pages, block_table, seq_lens, qh, score_mul, out_mul, negbk, negbv, live_heads);
 }
 
 // Optional query fusion for split-KV. The existing merge consumes the same partials.
@@ -1202,6 +1220,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "sink-free H800 MXFP4 decode with in-kernel BF16 query rotation and one-split merge", py::arg("pages"),
         py::arg("block_table"), py::arg("seq_lens"), py::arg("q"), py::arg("score_mul"), py::arg("out_mul"),
         py::arg("negbk"), py::arg("negbv"), py::arg("live_heads"));
+  m.def("decode_mxfp4_paged_single_q_into",
+        [](torch::Tensor pages, torch::Tensor block_table, torch::Tensor seq_lens, torch::Tensor qh,
+           double score_mul, double out_mul, int64_t negbk, int64_t negbv, int64_t live_heads,
+           torch::Tensor output) {
+          if (!output.defined()) return false;
+          return decode_mxfp4_paged_single_out<true>(
+              pages, block_table, seq_lens, qh, score_mul, out_mul, negbk, negbv, live_heads, output).has_value();
+        }, "Write one-split H800 MXFP4 decode directly into the output buffer");
   m.def("decode_mxfp4_paged_q", &decode_mxfp4_paged_q,
         "sink-free H800 MXFP4 split-KV decode with in-kernel BF16 query rotation", py::arg("pages"),
         py::arg("block_table"), py::arg("seq_lens"), py::arg("q"), py::arg("score_mul"), py::arg("out_mul"),

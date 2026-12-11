@@ -531,12 +531,30 @@ torch::Tensor merge_sink(torch::Tensor o, torch::Tensor ml, torch::Tensor q, tor
   return out;
 }
 
-torch::Tensor merge(torch::Tensor o, torch::Tensor ml) {
+static torch::Tensor merge_output(
+    const torch::Tensor& o, const torch::Tensor& ml, int64_t heads, torch::Tensor out) {
+  const int64_t batch = o.size(0);
+  const int64_t width = o.size(1) * heads;
+  if (!out.defined()) return torch::empty({batch, width, D}, o.options().dtype(torch::kBFloat16));
+  TORCH_CHECK(out.device() == o.device() && out.is_contiguous() && out.dim() == 3 &&
+              out.size(0) == batch && out.size(1) == width && out.size(2) == D &&
+              out.scalar_type() == torch::kBFloat16 && !out.is_alias_of(o) && !out.is_alias_of(ml),
+              "invalid H800 MXFP4 output buffer");
+  return out;
+}
+
+static void check_mxfp4_stats(const torch::Tensor& o, const torch::Tensor& ml) {
+  TORCH_CHECK(ml.device() == o.device() && ml.is_contiguous() && ml.dim() == 5 &&
+              ml.size(0) == o.size(0) && ml.size(1) == o.size(1) && ml.size(2) == o.size(2) &&
+              ml.size(3) == o.size(3) && ml.size(4) == 2 && ml.scalar_type() == torch::kFloat32);
+}
+
+static torch::Tensor merge_with_output(torch::Tensor o, torch::Tensor ml, torch::Tensor out = {}) {
   TORCH_CHECK(o.is_cuda() && o.is_contiguous() && o.dim() == 5 && (o.size(3) == 4 || o.size(3) == 8) && o.size(4) == D);
   const int GQA = o.size(3);
   TORCH_CHECK(ml.is_contiguous() && ml.dim() == 5);
   const int B = o.size(0), HKV = o.size(1), splits = o.size(2);
-  auto out = torch::empty({B, HKV * GQA, D}, o.options().dtype(torch::kBFloat16));
+  out = merge_output(o, ml, GQA, out);
   merge_kernel<<<B * HKV * GQA, D, 0, at::cuda::getCurrentCUDAStream()>>>(
       o.data_ptr<float>(), ml.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), splits, GQA);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "merge launch failed");
@@ -544,16 +562,15 @@ torch::Tensor merge(torch::Tensor o, torch::Tensor ml) {
 }
 
 
-std::optional<torch::Tensor> merge_mxfp4(torch::Tensor o, torch::Tensor ml, int64_t heads) {
+static std::optional<torch::Tensor> merge_mxfp4_with_output(
+    torch::Tensor o, torch::Tensor ml, int64_t heads, torch::Tensor out = {}) {
   TORCH_CHECK(o.is_cuda() && o.is_contiguous() && o.dim() == 5 && o.size(4) == D &&
               (o.size(3) == 4 || o.size(3) == 8) && o.scalar_type() == torch::kFloat32);
   if (std::string_view(at::cuda::getDeviceProperties(o.get_device())->name) != "NVIDIA H800" ||
       o.size(2) > 32 || reinterpret_cast<uintptr_t>(o.data_ptr()) % alignof(float4) != 0) return std::nullopt;
-  TORCH_CHECK(ml.device() == o.device() && ml.is_contiguous() && ml.dim() == 5 &&
-              ml.size(0) == o.size(0) && ml.size(1) == o.size(1) && ml.size(2) == o.size(2) &&
-              ml.size(3) == o.size(3) && ml.size(4) == 2 && ml.scalar_type() == torch::kFloat32);
+  check_mxfp4_stats(o, ml);
   TORCH_CHECK(heads >= 1 && heads <= o.size(3) && o.size(2) > 0);
-  auto out = torch::empty({o.size(0), o.size(1) * heads, D}, o.options().dtype(torch::kBFloat16));
+  out = merge_output(o, ml, heads, out);
   const int64_t n = out.numel() / D;
   if (n == 0) return out;
   auto* ptr = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
@@ -668,9 +685,27 @@ torch::Tensor merge_sink_pool_v2(torch::Tensor o, torch::Tensor ml, torch::Tenso
                               lshift, true, f32, max_warps);
 }
 
+torch::Tensor merge(torch::Tensor o, torch::Tensor ml) {
+  return merge_with_output(o, ml);
+}
+std::optional<torch::Tensor> merge_mxfp4(torch::Tensor o, torch::Tensor ml, int64_t heads) {
+  return merge_mxfp4_with_output(o, ml, heads);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("merge", &merge, "split-KV merge -> (B, HQ, 128) bf16");
   m.def("merge_mxfp4", &merge_mxfp4, "split-KV merge directly into live MXFP4 heads");
+  m.def("merge_mxfp4_into",
+        [](torch::Tensor o, torch::Tensor ml, int64_t heads, torch::Tensor out, bool compact) {
+          if (!out.defined() || reinterpret_cast<uintptr_t>(out.data_ptr()) % alignof(__nv_bfloat162) != 0 ||
+              out.is_alias_of(o) || out.is_alias_of(ml)) return false;
+          if (compact) return merge_mxfp4_with_output(o, ml, heads, out).has_value();
+          TORCH_CHECK(o.dim() == 5 && heads == o.size(3),
+                      "padded MXFP4 heads require the compact merger");
+          check_mxfp4_stats(o, ml);
+          merge_with_output(o, ml, out);
+          return true;
+        }, "Write split-KV H800 MXFP4 merge directly into the output buffer");
   m.def("merge_sink", &merge_sink, "split-KV merge plus BF16 sink tokens -> (B, HQ, 128) bf16");
   m.def("merge_sink_pool", &merge_sink_pool, "split-KV merge with per-sequence BF16 sinks from pools (vLLM plugin)");
   m.def("merge_sink_pool_f32", &merge_sink_pool_f32, "merge_sink_pool with an fp32 output (tests)");

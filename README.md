@@ -107,6 +107,7 @@ them in separate CTAs for small updates. Larger strided updates combine the V bi
 that share a word before issuing atomics. The split merge uses four CTAs per head
 when few query heads share sixteen KV splits. For a single request, the merge can start
 before the decode finishes and waits for the partials before reading them.
+In pure BF16 decode batches, the final kernel can write into the output buffer supplied by vLLM.
 
 ## Layout
 

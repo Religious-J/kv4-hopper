@@ -67,6 +67,10 @@ _K8_PREP_TWO = os.environ.get("KV4_K8_PREP", "one") == "two"
 _ABL_SKIP = set(x for x in os.environ.get("KV4_ABL_SKIP", "").split(",") if x)
 
 
+def _split_count(batch, kv_heads, cap):
+    return max(1, min(cap, _SPLIT_CTAS // max(1, batch * kv_heads)))
+
+
 def _rank_heads(mu, n_local):
     """11-13: the calibration holds every KV head (H, 128); under tensor parallelism this rank owns n_local of them.
     vLLM splits KV heads contiguously by rank when H >= TP, and replicates them when H < TP (rank r then holds head
@@ -263,6 +267,56 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
         st(key.to(torch.bfloat16), value.to(torch.bfloat16), slot_mapping.long(), self._kv4_pages(kv_cache),
            self._kv4_mu)
 
+    def forward(self, layer, query, key, value, kv_cache, attn_metadata, output=None,
+                output_scale=None, output_block_scale=None):
+        # vLLM already allocated the final output. On the sink-free H800 path,
+        # let the final CUDA kernel write it directly.
+        if (output is not None and attn_metadata is not None and not attn_metadata.is_prefill
+                and output_scale is None and output_block_scale is None
+                and query.dtype == output.dtype == torch.bfloat16
+                and output.device == query.device and output.is_contiguous() and output.ndim in (2, 3)
+                and output.data_ptr() % 4 == 0
+                and getattr(self._kv4_store, "_h800", False) and not self._kv4_sinks and not _ABL_SKIP):
+            n = attn_metadata.num_actual_tokens
+            nh, d = self.num_heads, self.head_size
+            if 0 < n == attn_metadata.seq_lens.numel() and n <= output.shape[0] and (
+                    (output.ndim == 2 and output.shape[1] == nh * d) or
+                    (output.ndim == 3 and output.shape[1:] == (nh, d))):
+                if self._decode_mxfp4_into(
+                        query[:n].view(n, nh, d), kv_cache.transpose(1, 2), attn_metadata,
+                        output[:n].view(n, nh, d)):
+                    return output
+        return super().forward(layer, query, key, value, kv_cache, attn_metadata,
+                               output, output_scale, output_block_scale)
+
+    def _decode_mxfp4_into(self, query, kv_cache, metadata, output):
+        from kv4_hopper.cuda import decode_fp4, merge
+
+        b, hk = query.shape[0], self.num_kv_heads
+        groups = self.num_heads // hk
+        if query.stride(-1) != 1:
+            return False
+
+        splits = _split_count(b, hk, _MAX_SPLITS)
+        decoder = decode_fp4.ext()
+        if splits == 1:
+            decode = getattr(decoder, "decode_mxfp4_paged_single_q_into", None)
+            if decode is None:
+                return False
+            return decode(self._kv4_pages(kv_cache), metadata.block_table, metadata.seq_lens,
+                          query, *self._kv4_args, groups, output)
+
+        compact = groups not in (4, 8) or (splits == 16 and b * self.num_heads <= 64)
+        if compact and splits > 32:
+            return False
+        decode = getattr(decoder, "decode_mxfp4_paged_q", None)
+        merge_into = getattr(merge.ext(), "merge_mxfp4_into", None)
+        if decode is None or merge_into is None:
+            return False
+        partials = decode(self._kv4_pages(kv_cache), metadata.block_table, metadata.seq_lens,
+                          query, *self._kv4_args, splits, groups)
+        return partials is not None and merge_into(*partials, groups, output, compact)
+
     def _decode_attention(self, query, kv_cache, attn_metadata, Pi, centroids, PiT=None, layer=None):
         from kv4_hopper.cuda import decode_fp4 as df
         from kv4_hopper.cuda import merge as mg
@@ -276,7 +330,7 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
             cap = _MAX_SPLITS_B1
         else:
             cap = _MAX_SPLITS
-        splits = max(1, min(cap, _SPLIT_CTAS // max(1, b * self.num_kv_heads)))
+        splits = _split_count(b, self.num_kv_heads, cap)
         hk, g = self.num_kv_heads, self.num_heads // self.num_kv_heads
         gk = 4 if g <= 4 else 8  # 11-12: the kernel runs 4 or 8 heads per kv head; q is zero-padded to that
         use_mxfp4_merge = gk != g
