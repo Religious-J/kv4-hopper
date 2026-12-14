@@ -245,6 +245,92 @@ def test_h800_mxfp4_adaptive_split_tracks_graph_lengths(heads):
     assert merger.merge_mxfp4_adaptive(*partials, aliased_lengths, heads, cutoff, aliased_output) is None
 
 
+@torch.inference_mode()
+@pytest.mark.parametrize("batch", (33, 64))
+def test_h800_mxfp4_single_split_order_tracks_graph_lengths(batch):
+    torch.manual_seed(139)
+    hkv, heads = 8, 4
+    lengths = tuple(4171 if i % 2 else 257 for i in range(batch))
+    cache, scale = _cache(hkv, lengths, 96)
+    _, table, lens = cache
+    initial_table = table.clone()
+    original_lengths = lens.clone()
+    q = torch.randn(batch, hkv * 6, 128, device="cuda", dtype=torch.bfloat16)[:, :hkv * heads]
+    output = torch.empty((batch, hkv * heads, 128), device="cuda", dtype=torch.bfloat16)
+    decoder = decode_fp4.ext()
+
+    def step():
+        assert decoder.decode_mxfp4_paged_single_q_into(*cache, q, *scale, heads, output)
+        return decoder.decode_mxfp4_paged_single_q(*cache, q, *scale, heads)
+
+    step()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        allocated = step()
+    for shift in (0, 1, batch // 2):
+        table.copy_(initial_table.roll(shift, dims=0))
+        lens.copy_(original_lengths.roll(shift))
+        lens[::5] = 0
+        q.mul_(1.0625)
+        graph.replay()
+        prepared = merge.prep_q_rot(q, hkv, True)
+        reference = decoder.decode_mxfp4_paged_single(*cache, prepared, *scale, heads)
+        _check(allocated, reference, torch.int16)
+        _check(output, reference, torch.int16)
+
+
+@torch.inference_mode()
+def test_h800_mxfp4_mixed_split_tracks_graph_lengths():
+    torch.manual_seed(137)
+    batch, hkv, heads = 32, 8, 4
+    long_len, short_len, cap = 65536, 257, 32
+    cache, scale = _cache(hkv, (long_len,) + (1024,) * (batch - 1), 1024)
+    pages, table, lens = cache
+    initial_table = table.clone()
+    projection = torch.randn(batch, hkv * 6, 128, device="cuda", dtype=torch.bfloat16)
+    query = projection[:, :hkv * heads]
+    padded = torch.full((batch + 2, hkv * heads, 128), -53.0, device="cuda", dtype=torch.bfloat16)
+    target = padded[1:-1]
+    decoder, merger = decode_fp4.ext(), merge.ext()
+
+    previous = None
+    graphs = []
+    for _ in range(2):
+        decoder.decode_mxfp4_mixed_q(*cache, query, *scale, cap, target)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            plan = decoder.prepare_mxfp4_mixed(lens, cap, previous)
+            assert plan is not None and plan is not previous
+            assert decoder.prepare_mxfp4_mixed(lens, cap, plan) is plan
+            actual = decoder.decode_mxfp4_mixed_q(*cache, query, *scale, cap, target, plan)
+            assert actual.data_ptr() == target.data_ptr()
+        previous = plan
+        graphs.append(graph)
+
+    for row in (0, None, batch - 1, batch // 2, None):
+        shift = row or 0
+        table.copy_(initial_table.roll(shift, dims=0))
+        lens.fill_(short_len)
+        if row is not None:
+            lens[row] = long_len
+        query.mul_(0.875)
+        expected = decoder.decode_mxfp4_paged_single_q(*cache, query, *scale, heads)
+        if row is not None:
+            region = slice(row, row + 1)
+            split = decoder.decode_mxfp4_paged_q(
+                pages, table[region], lens[region], query[region], *scale, cap, heads
+            )
+            expected[region].copy_(merger.merge(*split))
+        for graph in graphs:
+            graph.replay()
+            _check(target, expected, torch.int16)
+    assert (padded[0] == -53.0).all() and (padded[-1] == -53.0).all()
+
+    assert decoder.decode_mxfp4_mixed_q(pages, table[:, :127].contiguous(), lens, query, *scale, cap) is None
+    storage = torch.empty(target.numel() + 1, device="cuda", dtype=torch.bfloat16)
+    assert decoder.decode_mxfp4_mixed_q(*cache, query, *scale, cap, storage[1:].view_as(target)) is None
+
+
 def test_h800_mxfp4_four_split_merge():
     torch.manual_seed(128)
     b, hkv, heads = 16, 4, 7

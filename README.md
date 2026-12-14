@@ -116,6 +116,19 @@ below 32,768 tokens. It applies when the normal split heuristic selects 16 split
 and the page table can hold at least 32,768 tokens. The policy is off by default
 because changing the split count can change BF16 rounding on long requests.
 
+For single-split BF16 decode with 32–64 requests, eight KV heads and four query
+heads per KV head, the kernel starts longer requests first when sequence lengths
+vary. Each request keeps its original split boundary and output position.
+
+Set `KV4_H800_MIXED_SPLIT=1` for sink-free BF16 decode batches of 32–64 requests
+with eight KV heads and four query heads per KV head. This applies when the normal
+heuristic selects one split and the page table can hold at least 8,192 tokens. The GPU
+plans work from current sequence lengths on every CUDA Graph replay. It splits long
+stragglers and schedules longer unsplit requests ahead of shorter ones. Layers that
+share sequence lengths reuse the schedule inside a captured model forward. The
+policy is opt-in because splitting a row can change BF16 rounding. Uniform batches
+have little room to benefit from the extra scheduling work.
+
 ## Layout
 
 | Path | Contents |

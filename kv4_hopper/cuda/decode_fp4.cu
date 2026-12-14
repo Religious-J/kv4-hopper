@@ -21,11 +21,13 @@
 //   C = R2 (dim g; tokens 2t+8, 2t+9), D = R3 (dim g+8; same).
 //   V scales per stage (2 KB): [wg 2][kh 2][mt 2][warp 4][t 4][kk 4][j 2][e 2], token 128wg + 16(4kh+kk) + 2t + 8j + e,
 //   group 4mt + warp.
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <type_traits>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -70,6 +72,129 @@ constexpr int HALF = 128;
 constexpr int NCWARPS = 8;
 constexpr int NTHREADS = NCWARPS * 32 + 32;
 constexpr int NPAD = 8;
+constexpr int MIXED_KV_HEADS = 8;
+constexpr int MIXED_MIN_BATCH = 32;
+constexpr int MIXED_MAX_BATCH = 64;
+constexpr int MIXED_MIN_TABLE_PAGES = 128;
+constexpr int MIXED_MAX_EXTRA_TASKS = 64;
+
+enum MixedPlanSlot { MIXED_SPLIT_ROWS, MIXED_HAS_TASK_LIST, MIXED_TASK_COUNT, MIXED_HEADER_SIZE };
+
+struct MixedTask {
+  int row, first_partial, split, splits;
+
+  // Up to 64 rows, 128 compact partial slots and 32 splits per row.
+  __device__ int pack() const {
+    return row | (first_partial << 6) | (split << 13) | (splits << 18);
+  }
+
+  __device__ static MixedTask unpack(int code) {
+    return {code & 63, (code >> 6) & 127, (code >> 13) & 31, code >> 18};
+  }
+};
+
+struct MixedDecodeSchedule {
+  const int* plan = nullptr;
+  const int* tasks = nullptr;
+  __nv_bfloat16* output = nullptr;
+  int batch = 0;
+  int task_capacity = 0;
+};
+
+__host__ __device__ constexpr int mixed_extra_capacity(int rows, int split_cap) {
+  const int extra = rows * ((split_cap < 8 ? split_cap : 8) - 1);
+  return extra < MIXED_MAX_EXTRA_TASKS ? extra : MIXED_MAX_EXTRA_TASKS;
+}
+
+bool mixed_shape_supported(int batch, int split_cap) {
+  return batch >= MIXED_MIN_BATCH && batch <= MIXED_MAX_BATCH &&
+         split_cap >= 4 && split_cap <= 32 && (split_cap & (split_cap - 1)) == 0;
+}
+
+__device__ __forceinline__ int mixed_splits(int stages, int target, int cap) {
+  int splits = 1;
+  while (stages > splits * target && splits < cap) splits *= 2;
+  return splits;
+}
+
+__global__ void plan_mxfp4_mixed(const int* __restrict__ lens, int batch, int split_cap, int cta_slots,
+                                 int* __restrict__ plan, int* __restrict__ work) {
+  const int lane = threadIdx.x;
+  constexpr unsigned full = 0xffffffffu;
+  const int st0 = (lens[lane] + STAGE - 1) / STAGE;
+  const int st1 = lane + 32 < batch ? (lens[lane + 32] + STAGE - 1) / STAGE : 0;
+  const int total_stages = __reduce_add_sync(full, st0 + st1);
+  const int capacity = mixed_extra_capacity(batch / 4, split_cap);
+  // Estimate the work per resident CTA, with slack for partially filled stages.
+  const int one_wave = max(8, (MIXED_KV_HEADS * total_stages + cta_slots - 1) / cta_slots);
+  int target = (11 * one_wave + 9) / 10;
+  int sp0, sp1, slow, split_rows, extra_tasks;
+  unsigned low, high;
+  while (true) {
+    sp0 = mixed_splits(st0, target, split_cap);
+    sp1 = mixed_splits(st1, target, split_cap);
+    low = __ballot_sync(full, sp0 > 1);
+    high = __ballot_sync(full, sp1 > 1);
+    slow = __popc(low);
+    split_rows = slow + __popc(high);
+    extra_tasks = __reduce_add_sync(full, sp0 + sp1 - 2);
+    if (split_rows <= batch / 4 && extra_tasks <= capacity) break;
+    target *= 2;
+  }
+  // Larger unsplit rows run before the short tail. The split tasks run first.
+  const bool valid1 = lane + 32 < batch;
+  const int big = __reduce_max_sync(full, max(sp0 == 1 ? st0 : 0, valid1 && sp1 == 1 ? st1 : 0));
+  const int small = __reduce_min_sync(full, min(sp0 == 1 ? st0 : INT_MAX,
+                                              valid1 && sp1 == 1 ? st1 : INT_MAX));
+  const int threshold = max(16, big / 2 + 1);
+  const bool bucket = big - small >= 4 && big >= threshold;
+  const unsigned heavy0 = __ballot_sync(full, bucket && sp0 == 1 && st0 >= threshold);
+  const unsigned heavy1 = __ballot_sync(full, bucket && valid1 && sp1 == 1 && st1 >= threshold);
+  const int heavy_low = __popc(heavy0), heavy_rows = heavy_low + __popc(heavy1);
+  if (split_rows == 0 && (heavy_rows == 0 || heavy_rows == batch)) {
+    if (lane == 0) {
+      plan[MIXED_SPLIT_ROWS] = 0;
+      plan[MIXED_HAS_TASK_LIST] = 0;
+      plan[MIXED_TASK_COUNT] = batch;
+    }
+    return;
+  }
+  int scan0 = sp0 == 1 ? 0 : sp0;
+  int scan1 = sp1 == 1 ? 0 : sp1;
+#pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const int p0 = __shfl_up_sync(full, scan0, offset);
+    const int p1 = __shfl_up_sync(full, scan1, offset);
+    if (lane >= offset) {
+      scan0 += p0;
+      scan1 += p1;
+    }
+  }
+  const int low_tasks = __shfl_sync(full, scan0, 31);
+  const int split_tasks = split_rows + extra_tasks;
+  if (lane == 0) {
+    plan[MIXED_SPLIT_ROWS] = split_rows;
+    plan[MIXED_HAS_TASK_LIST] = 1;
+    plan[MIXED_TASK_COUNT] = batch + extra_tasks;
+  }
+  const unsigned before = (1u << lane) - 1u;
+  const auto append = [&](int row, int splits, int rank, int end, int near, bool heavy) {
+    if (splits > 1) {
+      const int start = end - splits;
+      plan[MIXED_HEADER_SIZE + rank] = MixedTask{row, start, 0, splits}.pack();
+      for (int i = 0; i < splits; ++i) work[start + i] = MixedTask{row, start, i, splits}.pack();
+    } else {
+      const int offset = heavy ? near : heavy_rows + row - rank - near;
+      work[split_tasks + offset] = MixedTask{row, 0, 0, 1}.pack();
+    }
+  };
+  append(lane, sp0, __popc(low & before), scan0, __popc(heavy0 & before), (heavy0 >> lane) & 1u);
+  if (valid1) {
+    append(lane + 32, sp1, slow + __popc(high & before), low_tasks + scan1,
+           heavy_low + __popc(heavy1 & before), (heavy1 >> lane) & 1u);
+  }
+}
+
 constexpr int GQA = 4;  // default group size; G = 8 (11-11) fills the wgmma N = 8 with real query heads
 constexpr int CODE_BYTES = STAGE * ROW_BYTES;  // 16 KB
 
@@ -169,6 +294,32 @@ __device__ __forceinline__ void sts128(uint32_t addr, const uint32_t (&a)[4]) {
 __device__ __forceinline__ uint32_t mx_lo(uint32_t x, uint32_t negB) { return __byte_perm(x, 0, 0x4240) * 1024u + negB; }
 __device__ __forceinline__ uint32_t mx_hi(uint32_t x, uint32_t negB) { return __byte_perm(x, 0, 0x4341) * 1024u + negB; }
 
+// The first warp builds and inverts a stable two-bin partition for the CTA's row slot.
+__device__ __forceinline__ int h800_ordered_row(const int* seq_lens, int batch, int slot) {
+  constexpr unsigned full = 0xffffffffu;
+  const int lane = threadIdx.x;
+  const bool high_valid = lane + 32 < batch;
+  const int low_len = seq_lens[lane];
+  const int high_len = high_valid ? seq_lens[lane + 32] : low_len;
+  const int maximum = __reduce_max_sync(full, max(low_len, high_len));
+  if (maximum < 4096) return slot;
+  const int minimum = __reduce_min_sync(full, min(low_len, high_len));
+  if (maximum - minimum < 1024) return slot;
+  const int threshold = max(4096, maximum / 2 + 1);
+  unsigned low = __ballot_sync(full, low_len >= threshold);
+  unsigned high = __ballot_sync(full, high_valid && high_len >= threshold);
+  const int heavy_rows = __popc(low) + __popc(high);
+  if (heavy_rows == 0 || heavy_rows == batch) return slot;
+  if (slot >= heavy_rows) {
+    slot -= heavy_rows;
+    const unsigned valid_high = batch == 64 ? full : (1u << (batch - 32)) - 1u;
+    low = ~low;
+    high = valid_high ^ high;
+  }
+  const int low_count = __popc(low);
+  if (slot < low_count) return __fns(low, 0, slot + 1);
+  return 32 + __fns(high, 0, slot - low_count + 1);
+}
 // MX = false: NVFP4 (E4M3 per 16, FP32 tensor scale). MX = true: MXFP4 (E8M0 per 32).
 //   MXFP4 K scales per stage (1 KB): [wg 2][sub 2][warp 4][g 8][k 2][(grp 2k, row g), (grp 2k+1, row g),
 //   (grp 2k, row g+8), (grp 2k+1, row g+8)] (groups of 32 dims = code word i covers k-steps 2i, 2i+1 = group i).
@@ -188,7 +339,8 @@ __device__ __forceinline__ uint32_t mx_hi(uint32_t x, uint32_t negB) { return __
 // 2t, 2t + 1 over both rows g and g + 8, so the softmax work per lane doubles and the tensor-core work is unchanged.
 template <int NST, bool MX, bool ILP, int DIAG = 0, bool PAGED = false, int G = 4, int ABL = 7,
           bool H20_MX = false, bool H800_MX = false, bool MERGE_SINGLE = false, bool PREP_QUERY = false,
-          bool RELEASE_MERGE = false, bool ADAPTIVE_SPLIT = false>
+          bool RELEASE_MERGE = false, bool ADAPTIVE_SPLIT = false, bool MIXED_BATCH = false,
+          bool ORDER_H800_ROWS = false>
 __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t* __restrict__ kp,   // (B,HKV,S,64)
                                                                 const uint8_t* __restrict__ ksc,  // (B,HKV,S,8)
                                                                 const uint8_t* __restrict__ vp,
@@ -202,7 +354,8 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
                                                                 const int* __restrict__ block_table,
                                                                 const int* __restrict__ seq_lens, int max_pages,
                                                                 int live_heads, int l2_bytes,
-                                                                int64_t q_batch_stride, int64_t q_head_stride, int split_cutoff) {
+                                                                int64_t q_batch_stride, int64_t q_head_stride, int split_cutoff,
+                                                                MixedDecodeSchedule mixed) {
   constexpr int SC_BYTES = sc_bytes<MX>();
   constexpr int SCQ = SC_BYTES / 4, PAGE_BYTES = 2 * (CODE_BYTES / 4 + SCQ);  // per page per kv head
   extern __shared__ __align__(128) uint8_t smem[];
@@ -224,9 +377,37 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
   constexpr bool WARP_PV = H20_MX || H800_MX;
 
   static_assert(!ADAPTIVE_SPLIT || RELEASE_MERGE);
-  const int split = blockIdx.x, h = blockIdx.y, b = blockIdx.z;
+  static_assert(!MIXED_BATCH || (PAGED && H800_MX && PREP_QUERY && G == 4 && !MERGE_SINGLE && !RELEASE_MERGE));
+  int split = blockIdx.x, h = blockIdx.y, b = blockIdx.z;
+  if constexpr (ORDER_H800_ROWS) {
+    static_assert(PAGED && H800_MX && MERGE_SINGLE && PREP_QUERY && G == 4 && !MIXED_BATCH);
+    __shared__ int ordered_row;
+    if (threadIdx.x < 32) {
+      const int row = h800_ordered_row(seq_lens, gridDim.z, b);
+      if (threadIdx.x == 0) ordered_row = row;
+    }
+    __syncthreads();
+    b = ordered_row;
+  }
   const int layout_splits = gridDim.x;
-  const int splits = ADAPTIVE_SPLIT && seq_lens[b] < split_cutoff ? 16 : layout_splits;
+  int splits = ADAPTIVE_SPLIT && seq_lens[b] < split_cutoff ? 16 : layout_splits;
+  int scratch_start = 0;
+  if constexpr (MIXED_BATCH) {
+    const int work = blockIdx.y;
+    h = blockIdx.x;
+    if (work >= mixed.plan[MIXED_TASK_COUNT]) return;
+    if (!mixed.plan[MIXED_HAS_TASK_LIST]) {
+      b = work;
+      split = 0;
+      splits = 1;
+    } else {
+      const auto task = MixedTask::unpack(mixed.tasks[work]);
+      b = task.row;
+      split = task.split;
+      splits = task.splits;
+      scratch_start = task.first_partial;
+    }
+  }
   const bool release_merge = RELEASE_MERGE && (!ADAPTIVE_SPLIT || splits == 16);
   if constexpr (ADAPTIVE_SPLIT) {
     // A captured graph reserves 32 slots, but only the first 16 participate
@@ -239,6 +420,8 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
   const int tok_per = S / splits, tok0 = split * tok_per;
   int niter = tok_per / STAGE, len = S, g0 = tok0 / STAGE;  // g0: first stage of this split within the sequence
   const size_t bh = (size_t)b * HKV + h;
+  const size_t scratch_head = MIXED_BATCH ? (size_t)(scratch_start + split) * HKV + h
+                                         : bh * layout_splits + split;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   if constexpr (PAGED) {
     len = seq_lens[b];
@@ -246,16 +429,23 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
     g0 = split * per;
     niter = max(0, min(nstb, g0 + per) - g0);
     if (niter == 0) {  // nothing for this split: a neutral partial for the merge
+      if constexpr (MIXED_BATCH) {
+        if (splits == 1) {
+          auto* o = mixed.output + bh * G * D;
+          for (int i = tid; i < G * D; i += NTHREADS) o[i] = merge_single(0.f, -INFINITY, 0.f);
+          return;
+        }
+      }
       if constexpr (MERGE_SINGLE) {
         auto* o = out_o + bh * live_heads * D;
         for (int i = tid; i < live_heads * D; i += NTHREADS) {
           o[i] = merge_single(0.f, -INFINITY, 0.f);
         }
       } else {
-        float* o = out_o + ((bh * layout_splits + split) * G) * D;
+        float* o = out_o + (scratch_head * G) * D;
         for (int i = tid; i < G * D; i += NTHREADS) o[i] = 0.f;
         if (tid < G) {
-          float* ml = out_ml + ((bh * layout_splits + split) * G + tid) * 2;
+          float* ml = out_ml + (scratch_head * G + tid) * 2;
           ml[0] = -INFINITY, ml[1] = 0.f;
         }
       }
@@ -271,7 +461,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
   if constexpr (H800_MX) {
     // Graph-captured page tables include the model's length padding. Estimate
     // the payload from this request's actual length, which is already loaded.
-    const size_t batch_kv_bytes = (static_cast<size_t>(len) + 63) / 64 * gridDim.z * HKV * PAGE_BYTES;
+    const size_t batch_kv_bytes = (static_cast<size_t>(len) + 63) / 64 * (MIXED_BATCH ? mixed.batch : gridDim.z) * HKV * PAGE_BYTES;
     stream_kv = batch_kv_bytes >= l2_bytes / 2 && batch_kv_bytes <= static_cast<size_t>(3) * l2_bytes;
   }
   auto load_page = [&](void* dst, const void* src, uint64_t* barrier) {
@@ -893,7 +1083,7 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
       Lt[j] = w0[j] * L[j] + w1[j] * l1;
       M[j] = mm;
     }
-    auto* o = out_o + (MERGE_SINGLE ? bh * live_heads : (bh * layout_splits + split) * G) * D;
+    auto* o = out_o + (MERGE_SINGLE ? bh * live_heads : scratch_head * G) * D;
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
       const int dim = 64 * mt + 16 * wi + g;
@@ -906,6 +1096,15 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
           if constexpr (MERGE_SINGLE) {
             o[head * D + dim] = merge_single(v0, M[j], Lt[j]);
             o[head * D + dim + 8] = merge_single(v1, M[j], Lt[j]);
+          } else if constexpr (MIXED_BATCH) {
+            if (splits == 1) {
+              auto* direct = mixed.output + (bh * G + head) * D + dim;
+              direct[0] = merge_single(v0, M[j], Lt[j]);
+              direct[8] = merge_single(v1, M[j], Lt[j]);
+            } else {
+              o[head * D + dim] = v0;
+              o[head * D + dim + 8] = v1;
+            }
           } else {
             o[head * D + dim] = v0;
             o[head * D + dim + 8] = v1;
@@ -914,8 +1113,8 @@ __global__ void __launch_bounds__(NTHREADS, 2) decode_nvfp4_kernel(const uint8_t
       }
     }
     if constexpr (!MERGE_SINGLE) {
-      if (wi == 0 && g == 0) {
-        float* ml = out_ml + ((bh * layout_splits + split) * G + 2 * t) * 2;
+      if (wi == 0 && g == 0 && (!MIXED_BATCH || splits > 1)) {
+        float* ml = out_ml + (scratch_head * G + 2 * t) * 2;
         ml[0] = M[0], ml[1] = Lt[0], ml[2] = M[1], ml[3] = Lt[1];
       }
     }
@@ -939,7 +1138,7 @@ void launch(const torch::Tensor& kp, const torch::Tensor& ksc, const torch::Tens
       reinterpret_cast<const uint8_t*>(kp.data_ptr()), ksc.data_ptr<uint8_t>(),
       reinterpret_cast<const uint8_t*>(vp.data_ptr()), vsc.data_ptr<uint8_t>(),
       reinterpret_cast<const __half*>(qh.data_ptr()), out_o.data_ptr<float>(), out_ml.data_ptr<float>(), S, HKV,
-      score_mul, out_mul, negbk, negbv, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0);
+      score_mul, out_mul, negbk, negbv, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, {});
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "decode_fp4 launch failed");
 }
 
@@ -961,20 +1160,22 @@ void launch_abl(const torch::Tensor& kp, const torch::Tensor& ksc, const torch::
       reinterpret_cast<const uint8_t*>(kp.data_ptr()), ksc.data_ptr<uint8_t>(),
       reinterpret_cast<const uint8_t*>(vp.data_ptr()), vsc.data_ptr<uint8_t>(),
       reinterpret_cast<const __half*>(qh.data_ptr()), out_o.data_ptr<float>(), out_ml.data_ptr<float>(), S, HKV,
-      score_mul, out_mul, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0);
+      score_mul, out_mul, 0u, 0u, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, {});
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "decode_fp4_abl launch failed");
 }
 
 template <bool MX, int DIAG = 0, int G = 4, bool H20_MX = false, bool H800_MX = false,
-          bool MERGE_SINGLE = false, bool PREP_QUERY = false, bool RELEASE_MERGE = false, bool ADAPTIVE_SPLIT = false>
+          bool MERGE_SINGLE = false, bool PREP_QUERY = false, bool RELEASE_MERGE = false, bool ADAPTIVE_SPLIT = false, bool MIXED_BATCH = false,
+          bool ORDER_H800_ROWS = false>
 void launch_paged(const torch::Tensor& pages, const torch::Tensor& block_table, const torch::Tensor& seq_lens,
                   const torch::Tensor& qh, torch::Tensor& out_o, torch::Tensor& out_ml, int splits, float score_mul,
-                  float out_mul, uint32_t negbk, uint32_t negbv, int live_heads = G, int split_cutoff = 0) {
+                  float out_mul, uint32_t negbk, uint32_t negbv, int live_heads = G, int split_cutoff = 0,
+                  MixedDecodeSchedule mixed = {}) {
   constexpr int NST = 2;
   const int B = seq_lens.size(0), max_pages = block_table.size(1);
   const int HKV = DIAG == 5 ? pages.size(0) : pages.size(1), npool = DIAG == 5 ? pages.size(1) : 0;
   constexpr size_t smem = smem_bytes<NST, MX, G>() + (H20_MX || H800_MX ? NST * STAGE * sizeof(uint2) : 0);
-  auto kern = decode_nvfp4_kernel<NST, MX, false, DIAG, true, G, 7, H20_MX, H800_MX, MERGE_SINGLE, PREP_QUERY, RELEASE_MERGE, ADAPTIVE_SPLIT>;
+  auto kern = decode_nvfp4_kernel<NST, MX, false, DIAG, true, G, 7, H20_MX, H800_MX, MERGE_SINGLE, PREP_QUERY, RELEASE_MERGE, ADAPTIVE_SPLIT, MIXED_BATCH, ORDER_H800_ROWS>;
   static bool configured = false;
   if (!configured) {
     TORCH_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess);
@@ -982,7 +1183,7 @@ void launch_paged(const torch::Tensor& pages, const torch::Tensor& block_table, 
   }
   int l2_bytes = 0;
   if constexpr (H800_MX) l2_bytes = at::cuda::getDeviceProperties(pages.get_device())->l2CacheSize;
-  dim3 grid(splits, HKV, B);
+  const dim3 grid = MIXED_BATCH ? dim3(HKV, mixed.task_capacity) : dim3(splits, HKV, B);
   using Output = std::conditional_t<MERGE_SINGLE, __nv_bfloat16, float>;
   using Query = std::conditional_t<PREP_QUERY, __nv_bfloat16, __half>;
   kern<<<grid, NTHREADS, smem, at::cuda::getCurrentCUDAStream()>>>(
@@ -990,7 +1191,8 @@ void launch_paged(const torch::Tensor& pages, const torch::Tensor& block_table, 
       reinterpret_cast<Output*>(out_o.data_ptr()), MERGE_SINGLE ? nullptr : out_ml.data_ptr<float>(),
       npool, HKV, score_mul, out_mul, negbk, negbv, pages.data_ptr<uint8_t>(),
       block_table.data_ptr<int>(), seq_lens.data_ptr<int>(), max_pages, live_heads, l2_bytes,
-      PREP_QUERY ? qh.stride(0) : 0, PREP_QUERY ? qh.stride(1) : 0, split_cutoff);
+      PREP_QUERY ? qh.stride(0) : 0, PREP_QUERY ? qh.stride(1) : 0, split_cutoff,
+      mixed);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "decode_fp4_paged launch failed");
 }
 
@@ -1135,6 +1337,14 @@ std::optional<torch::Tensor> decode_mxfp4_paged_single_out(torch::Tensor pages, 
   const uint32_t bk = static_cast<uint32_t>(negbk), bv = static_cast<uint32_t>(negbv);
   const bool aligned = PREP_QUERY || reinterpret_cast<uintptr_t>(qh.data_ptr()) % alignof(uint4) == 0;
   torch::Tensor unused;
+  if constexpr (PREP_QUERY) {
+    if (live_heads == 4 && pages.size(1) == MIXED_KV_HEADS &&
+        batch >= MIXED_MIN_BATCH && batch <= MIXED_MAX_BATCH && block_table.size(1) >= 64) {
+      launch_paged<true, 0, 4, false, true, true, true, false, false, false, true>(
+          pages, block_table, seq_lens, qh, out, unused, 1, sm, om, bk, bv, live_heads);
+      return out;
+    }
+  }
   if (live_heads <= 4 && aligned) {
     launch_paged<true, 0, 4, false, true, true, PREP_QUERY>(pages, block_table, seq_lens, qh, out, unused, 1, sm, om, bk, bv, live_heads);
   } else if (live_heads <= 4) {
@@ -1207,6 +1417,125 @@ std::optional<std::vector<torch::Tensor>> decode_mxfp4_paged_adaptive_split_q(
   return std::vector<torch::Tensor>{o, ml};
 }
 
+
+namespace {
+
+__global__ void __launch_bounds__(128) finish_mxfp4_mixed(
+    const int* __restrict__ plan, const float* __restrict__ o, const float* __restrict__ ml,
+    __nv_bfloat16* __restrict__ out, int kv_heads) {
+  constexpr int G = 4;
+  const int rank = blockIdx.y;
+  if (rank >= plan[MIXED_SPLIT_ROWS]) return;
+  const int head = blockIdx.x * G + threadIdx.x / 32, lane = threadIdx.x % 32;
+  const auto task = MixedTask::unpack(plan[MIXED_HEADER_SIZE + rank]);
+  const int row = task.row, splits = task.splits;
+  const int index = (task.first_partial * kv_heads + head / G) * G + head % G;
+  const int split_stride = kv_heads * G;
+  const float* stats = ml + index * 2;
+  constexpr unsigned mask = 0xffffffffu;
+  const float m = lane < splits ? stats[lane * 2 * split_stride] : -INFINITY;
+  float maximum = m;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1)
+    maximum = fmaxf(maximum, __shfl_xor_sync(mask, maximum, offset));
+  const float w = lane < splits ? exp2f(m - maximum) * stats[lane * 2 * split_stride + 1] : 0.0f;
+  const float4* values = reinterpret_cast<const float4*>(o + index * D) + lane;
+  float4 num{};
+  float den = 0.0f;
+  for (int i = 0; i < splits; ++i) {
+    const float weight = __shfl_sync(mask, w, i);
+    const float4 v = values[i * (split_stride * D / 4)];
+    num.x += weight * v.x;
+    num.y += weight * v.y;
+    num.z += weight * v.z;
+    num.w += weight * v.w;
+    den += weight;
+  }
+  auto* dst = reinterpret_cast<__nv_bfloat162*>(out + (row * kv_heads * G + head) * D) + lane * 2;
+  dst[0] = __floats2bfloat162_rn(num.x / den, num.y / den);
+  dst[1] = __floats2bfloat162_rn(num.z / den, num.w / den);
+}
+
+}  // namespace
+
+struct Mxfp4MixedPlan {
+  torch::Tensor seq_lens;
+  torch::Tensor routes;
+  torch::Tensor tasks;
+  torch::Tensor partials;
+  torch::Tensor stats;
+  at::cuda::CUDAStream stream;
+  int split_cap;
+  unsigned long long capture_id;
+};
+
+std::shared_ptr<Mxfp4MixedPlan> prepare_mxfp4_mixed(
+    torch::Tensor lens, int split_cap, std::shared_ptr<Mxfp4MixedPlan> reusable = nullptr) {
+  if (!lens.is_cuda() || lens.scalar_type() != torch::kInt || !lens.is_contiguous() || lens.dim() != 1 ||
+      !mixed_shape_supported(lens.size(0), split_cap) ||
+      std::string_view(at::cuda::getDeviceProperties(lens.get_device())->name) != "NVIDIA H800") return nullptr;
+  constexpr int G = 4, KV = MIXED_KV_HEADS;
+  const int batch = lens.size(0), rows = batch / 4;
+  const c10::cuda::CUDAGuard guard(lens.device());
+  const auto stream = at::cuda::getCurrentCUDAStream(lens.get_device());
+  unsigned long long capture_id = 0;
+  cudaStreamCaptureStatus capture_status;
+  C10_CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &capture_status, &capture_id));
+  capture_id = capture_status == cudaStreamCaptureStatusActive ? capture_id : 0;
+  if (reusable && capture_id != 0 && reusable->capture_id == capture_id &&
+      reusable->stream == stream && reusable->split_cap == split_cap &&
+      reusable->seq_lens.data_ptr() == lens.data_ptr() && reusable->seq_lens.size(0) == batch) return reusable;
+  auto routes = torch::empty({MIXED_HEADER_SIZE + rows}, lens.options());
+  const int extra = mixed_extra_capacity(rows, split_cap);
+  const int max_split_tasks = rows + extra;
+  auto tasks = torch::empty({batch + extra}, lens.options());
+  auto partials = torch::empty({max_split_tasks, KV, G, D}, lens.options().dtype(torch::kFloat));
+  auto stats = torch::empty({max_split_tasks, KV, G, 2}, lens.options().dtype(torch::kFloat));
+  const int cta_slots = 2 * at::cuda::getDeviceProperties(lens.get_device())->multiProcessorCount;
+  plan_mxfp4_mixed<<<1,32,0,stream>>>(lens.data_ptr<int>(), batch, split_cap, cta_slots,
+                                     routes.data_ptr<int>(), tasks.data_ptr<int>());
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "plan_mxfp4_mixed launch failed");
+  return std::make_shared<Mxfp4MixedPlan>(
+      Mxfp4MixedPlan{lens, routes, tasks, partials, stats, stream, split_cap, capture_id});
+}
+
+std::optional<torch::Tensor> decode_mxfp4_mixed_q(
+    torch::Tensor pages, torch::Tensor table, torch::Tensor lens, torch::Tensor q,
+    double score_mul, double out_mul, int64_t negbk, int64_t negbv, int split_cap,
+    std::optional<torch::Tensor> output, std::shared_ptr<Mxfp4MixedPlan> prepared) {
+  constexpr int G = 4, KV = MIXED_KV_HEADS;
+  if (!check_h800_mxfp4_inputs<true>(pages, table, lens, q, G)) return std::nullopt;
+  const int batch = lens.size(0);
+  if (!mixed_shape_supported(batch, split_cap) || pages.size(1) != KV ||
+      table.size(1) < MIXED_MIN_TABLE_PAGES) return std::nullopt;
+  auto out = output.value_or(torch::Tensor());
+  if (out.defined()) {
+    if (out.device() != q.device() || !out.is_contiguous() || out.dim() != 3 ||
+        out.size(0) != batch || out.size(1) != KV * G || out.size(2) != D ||
+        out.scalar_type() != torch::kBFloat16 ||
+        reinterpret_cast<uintptr_t>(out.data_ptr()) % alignof(__nv_bfloat162) != 0 ||
+        out.is_alias_of(q) || out.is_alias_of(pages) || out.is_alias_of(table) || out.is_alias_of(lens))
+      return std::nullopt;
+  } else {
+    out = torch::empty({batch, KV * G, D}, q.options());
+  }
+  const c10::cuda::CUDAGuard guard(lens.device());
+  auto plan = prepare_mxfp4_mixed(lens, split_cap, std::move(prepared));
+  if (!plan) return std::nullopt;
+  const auto stream = at::cuda::getCurrentCUDAStream(lens.get_device());
+  const int* plan_ptr = plan->routes.data_ptr<int>();
+  auto* dest = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  const MixedDecodeSchedule schedule{plan_ptr, plan->tasks.data_ptr<int>(), dest, batch,
+                                     static_cast<int>(plan->tasks.numel())};
+  launch_paged<true, 0, G, false, true, false, true, false, false, true>(
+      pages, table, lens, q, plan->partials, plan->stats, split_cap,
+      score_mul, out_mul, negbk, negbv, G, 0, schedule);
+  finish_mxfp4_mixed<<<dim3(KV, batch / 4),128,0,stream>>>(
+      plan_ptr, plan->partials.data_ptr<float>(), plan->stats.data_ptr<float>(), dest, KV);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "finish_mxfp4_mixed launch failed");
+  return out;
+}
+
 // P2 cumulative ablation (docs/plan_EN.md "P2"): the dense NVFP4 G = 4 kernel with the ABL switches (see tile_off).
 // The cache layout must match abl (decode_fp4.py: prepare_abl). Returns as decode_fp4().
 std::vector<torch::Tensor> decode_fp4_abl(torch::Tensor kp, torch::Tensor ksc, torch::Tensor vp, torch::Tensor vsc,
@@ -1245,6 +1574,13 @@ std::vector<torch::Tensor> decode_nvfp4(torch::Tensor kp, torch::Tensor ksc, tor
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  py::class_<Mxfp4MixedPlan, std::shared_ptr<Mxfp4MixedPlan>>(m, "Mxfp4MixedPlan", py::module_local());
+  m.def("prepare_mxfp4_mixed", &prepare_mxfp4_mixed, py::arg("seq_lens"), py::arg("split_cap"),
+        py::arg("reusable") = nullptr);
+  m.def("decode_mxfp4_mixed_q", &decode_mxfp4_mixed_q,
+        py::arg("pages"), py::arg("table"), py::arg("lens"), py::arg("q"), py::arg("score_mul"),
+        py::arg("out_mul"), py::arg("negbk"), py::arg("negbv"),
+        py::arg("split_cap") = 8, py::arg("output") = py::none(), py::arg("prepared") = nullptr);
   m.def("decode_mxfp4_paged_adaptive_split_q", &decode_mxfp4_paged_adaptive_split_q);
   m.def("decode_nvfp4", &decode_nvfp4, "Hopper NVFP4 KV decode (E2M1 bit placement, E4M3 scales via HMUL2)");
   m.def("decode_fp4_paged", &decode_fp4_paged, "paged, variable-length NVFP4 / MXFP4 decode", py::arg("pages"),

@@ -40,6 +40,7 @@ _MAX_SPLITS = int(os.environ.get("KV4_MAX_SPLITS", "16"))
 # The opt-in adds parallelism at long context, with the rounding of 32 splits.
 _H800_ADAPTIVE_SPLIT = os.environ.get("KV4_H800_ADAPTIVE_SPLIT") == "1"
 _H800_ADAPTIVE_CUTOFF = 32768
+_H800_MIXED_SPLIT = os.environ.get("KV4_H800_MIXED_SPLIT") == "1"
 # 11-22 (docs/smallbatch_merge_log.md): the sink merge runs with its splits spread over warps (merge.cu
 # merge_sink_pool_v2_kernel, KV4_MERGE_WARPS warps at most, default 8). Default since 11-22 (KV4_MERGE=v2, check jobs
 # 12073147 / 12073148 / 12074215); KV4_MERGE=v1 = the old serial kernel (merge_sink_pool_kernel).
@@ -308,6 +309,33 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
             return None
         return finish(*partials, lens, groups, _H800_ADAPTIVE_CUTOFF, output)
 
+    def _decode_mxfp4_mixed(self, decoder, query, pages, metadata, groups, output=None):
+        if (not getattr(self._kv4_store, "_h800", False) or self.num_kv_heads != 8 or groups != 4
+                or not 32 <= query.shape[0] <= 64 or metadata.block_table.shape[1] < 128):
+            return None
+        decode = getattr(decoder, "decode_mxfp4_mixed_q", None)
+        if decode is None:
+            return None
+
+        lens = metadata.seq_lens
+        plan = None
+        if torch.cuda.is_current_stream_capturing():
+            from vllm.forward_context import get_forward_context, is_forward_context_available
+
+            if is_forward_context_available():
+                stream = torch.cuda.current_stream(lens.device)
+                key = (lens.device, lens.data_ptr(), lens.numel(), stream.cuda_stream)
+                plans = get_forward_context().additional_kwargs.setdefault("kv4_h800_mixed_plans", {})
+                entry = plans.get(key)
+                layer_id = id(self)
+                # A later model call can reuse the same ForwardContext during capture.
+                previous = None if entry is None or layer_id in entry[1] else entry[0]
+                plan = decoder.prepare_mxfp4_mixed(lens, 32, previous)
+                visited = entry[1] if previous is not None and plan is previous else set()
+                visited.add(layer_id)
+                plans[key] = plan, visited
+        return decode(pages, metadata.block_table, lens, query, *self._kv4_args, 32, output, plan)
+
     def _decode_mxfp4_into(self, query, kv_cache, metadata, output):
         from kv4_hopper.cuda import decode_fp4, merge
 
@@ -319,10 +347,14 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
         splits = _split_count(b, hk, _MAX_SPLITS)
         decoder = decode_fp4.ext()
         if splits == 1:
+            pages = self._kv4_pages(kv_cache)
+            if _H800_MIXED_SPLIT and self._decode_mxfp4_mixed(
+                    decoder, query, pages, metadata, groups, output) is not None:
+                return True
             decode = getattr(decoder, "decode_mxfp4_paged_single_q_into", None)
             if decode is None:
                 return False
-            return decode(self._kv4_pages(kv_cache), metadata.block_table, metadata.seq_lens,
+            return decode(pages, metadata.block_table, metadata.seq_lens,
                           query, *self._kv4_args, groups, output)
 
         if _H800_ADAPTIVE_SPLIT:
@@ -397,6 +429,10 @@ class KV4UltraQuantImpl(UltraQuantAttentionImpl):
             # vLLM can pass Q as a view into the joint QKV projection.
             if fuse_mx and query.dtype == torch.bfloat16 and query.stride(-1) == 1:
                 if splits == 1:
+                    if _H800_MIXED_SPLIT:
+                        out = self._decode_mxfp4_mixed(decoder, query, pages, attn_metadata, g)
+                        if out is not None:
+                            return out
                     decode_single_q = getattr(decoder, "decode_mxfp4_paged_single_q", None)
                     if decode_single_q is not None:
                         out = decode_single_q(pages, attn_metadata.block_table, attn_metadata.seq_lens,
